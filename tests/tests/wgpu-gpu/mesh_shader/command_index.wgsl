@@ -51,9 +51,10 @@ fn write_mesh(logical_id: u32, material_id: u32) {
     let center_x = f32(logical_id) * 0.4 - 0.6;
     mesh_output.vertex_count = 3;
     mesh_output.primitive_count = 1;
-    mesh_output.vertices[0].position = vec4f(center_x - 0.15, -0.15, 0.0, 1.0);
-    mesh_output.vertices[1].position = vec4f(center_x + 0.15, -0.15, 0.0, 1.0);
-    mesh_output.vertices[2].position = vec4f(center_x, 0.15, 0.0, 1.0);
+    let depth = select(0.0, 0.75, logical_id == 3u);
+    mesh_output.vertices[0].position = vec4f(center_x - 0.15, -0.15, depth, 1.0);
+    mesh_output.vertices[1].position = vec4f(center_x + 0.15, -0.15, depth, 1.0);
+    mesh_output.vertices[2].position = vec4f(center_x, 0.15, depth, 1.0);
     mesh_output.vertices[0].material_id = material_id;
     mesh_output.vertices[1].material_id = material_id;
     mesh_output.vertices[2].material_id = material_id;

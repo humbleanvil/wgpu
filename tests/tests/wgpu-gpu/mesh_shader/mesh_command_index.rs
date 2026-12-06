@@ -465,11 +465,33 @@ fn mesh_command_index_ordinal_draw(
     args: &wgpu::Buffer,
     counts: &wgpu::Buffer,
 ) {
+    mesh_command_index_ordinal_draw_at_offsets(
+        pass,
+        pipeline,
+        bind_groups,
+        args,
+        counts,
+        112,
+        12,
+        4,
+    );
+}
+
+fn mesh_command_index_ordinal_draw_at_offsets(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipeline: &wgpu::RenderPipeline,
+    bind_groups: [&wgpu::BindGroup; 3],
+    args: &wgpu::Buffer,
+    counts: &wgpu::Buffer,
+    args_offset: u64,
+    count_offset: u64,
+    max_count: u32,
+) {
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_groups[0], &[]);
     pass.set_bind_group(1, bind_groups[1], &[]);
     pass.set_bind_group(2, bind_groups[2], &[0, 0]);
-    pass.multi_draw_mesh_tasks_indirect_count(args, 112, counts, 12, 4);
+    pass.multi_draw_mesh_tasks_indirect_count(args, args_offset, counts, count_offset, max_count);
 }
 
 #[derive(Clone, Copy)]
@@ -974,11 +996,29 @@ fn mesh_command_index_mixed_mrt_order(
         pass.draw(0..3, 0..1);
     };
     if ordinal_first {
-        mesh_command_index_ordinal_draw(&mut pass, ordinal_pipeline, bind_groups, args, counts);
+        mesh_command_index_ordinal_draw_at_offsets(
+            &mut pass,
+            ordinal_pipeline,
+            bind_groups,
+            args,
+            counts,
+            16,
+            0,
+            4,
+        );
         standard_draw(&mut pass);
     } else {
         standard_draw(&mut pass);
-        mesh_command_index_ordinal_draw(&mut pass, ordinal_pipeline, bind_groups, args, counts);
+        mesh_command_index_ordinal_draw_at_offsets(
+            &mut pass,
+            ordinal_pipeline,
+            bind_groups,
+            args,
+            counts,
+            16,
+            0,
+            4,
+        );
     }
 }
 
@@ -1474,6 +1514,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         mesh_command_index_target(device),
         mesh_command_index_target(device),
         mesh_command_index_target(device),
+        mesh_command_index_target(device),
     ];
     let make_attachment = |format, label| {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -1556,6 +1597,11 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         contents: bytemuck::cast_slice(&[[-0.95f32, -0.75], [-0.10, -0.75], [-0.55, 0.75]]),
         usage: wgpu::BufferUsages::VERTEX,
     });
+    let standard_mrt_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("ordinary MRT overlap positions for depth ordering"),
+        contents: bytemuck::cast_slice(&[[-2.0f32, -2.0], [2.0, -2.0], [0.0, 4.0]]),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
     let standard_instances = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("ordinary mixed instance material index"),
         contents: bytemuck::cast_slice(&[1u32]),
@@ -1564,6 +1610,12 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     let standard_resources = StandardVertexResources {
         material_group: &material_group,
         vertices: &standard_vertices,
+        instances: &standard_instances,
+        indices: &standard_indices,
+    };
+    let standard_mrt_resources = StandardVertexResources {
+        material_group: &material_group,
+        vertices: &standard_mrt_vertices,
         instances: &standard_instances,
         indices: &standard_indices,
     };
@@ -1728,7 +1780,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             mesh_command_index_mixed_order(
                 &mut encoder,
                 ordinal_first,
-                &task_pipeline,
+                &mesh_only_pipeline,
                 ordinary_draw,
                 groups,
                 &targets[target_index + index],
@@ -1764,7 +1816,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             &ordinal_mrt_pipeline,
             &standard_mrt_pipeline,
             groups,
-            standard_resources,
+            standard_mrt_resources,
             &views[0],
             &views[1],
             &views[2],
@@ -1894,11 +1946,35 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         "equal-capacity ordinal submission reuses a completed ICB allocation"
     );
 
+    let mut mixed_pooled_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("pooled standalone ordinal mixed with ordinary vertex draw"),
+    });
+    mesh_command_index_mixed_order(
+        &mut mixed_pooled_encoder,
+        true,
+        &mesh_only_pipeline,
+        OrdinaryMixedDraw::Vertex {
+            pipeline: &standard_pipeline,
+            resources: standard_resources,
+            kind: OrdinaryVertexDraw::Direct,
+        },
+        groups,
+        &targets[22],
+        &indirect_buffer,
+        &count_buffer,
+    );
+    readbacks[22].copy_from(device, &mut mixed_pooled_encoder, &targets[22]);
+    ctx.queue.submit([mixed_pooled_encoder.finish()]);
+
+    // Drop every source handle while this pooled mixed submission is in
+    // flight. The queued generation and render commands must retain their
+    // pipeline, ordinal table, indirect/count buffers, bind groups and inputs.
     drop(frame_group);
     drop(material_group);
     drop(mesh_group);
     drop(mesh_group_wide);
     drop(replacement_mesh_group);
+    drop(direct_resource_group);
     drop(frame_buffer);
     drop(material_textures);
     drop(material_views);
@@ -1908,6 +1984,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(diagnostic_buffer);
     drop(indirect_buffer);
     drop(count_buffer);
+    drop(args_shader);
     drop(args_group);
     drop(args_pipeline);
     drop(task_pipeline);
@@ -1916,8 +1993,10 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(immediate_layout);
     drop(standard_indices);
     drop(standard_vertices);
+    drop(standard_mrt_vertices);
     drop(standard_instances);
     drop(standard_layout);
+    drop(standard_pipeline);
     drop(standard_mrt_pipeline);
     drop(ordinal_mrt_pipeline);
     drop(pooled_pipeline);
@@ -1925,12 +2004,29 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(pooled_depth);
     drop(mesh_only_pipeline);
     drop(ordinary_pipeline);
+    drop(ordinary_shrink_pipeline);
+    drop(ordinary_shrink_layout);
     drop(shader);
     drop(layout);
     drop(frame_layout);
     drop(material_layout);
     drop(mesh_layout);
+    drop(direct_resource_layout);
     drop(targets);
+    drop(attachment_targets);
+
+    ctx.async_poll(wgpu::PollType::wait_indefinitely())
+        .await
+        .unwrap();
+    assert_eq!(
+        device
+            .get_internal_counters()
+            .hal
+            .indirect_command_buffer_memory
+            .read(),
+        retained_icb_bytes,
+        "equal-capacity mixed submission reuses the pooled ordinal ICB"
+    );
 
     let mut images = Vec::with_capacity(readbacks.len());
     for readback in &readbacks {
@@ -2056,11 +2152,15 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         mesh_command_index_pixel(images[9].all(), 51, 32),
         expected_blue
     );
-    for attachments in &attachment_images {
-        assert_eq!(
-            mesh_command_index_pixel(attachments[0].all(), 51, 32),
-            expected_red
-        );
+    assert_eq!(
+        mesh_command_index_pixel(images[22].all(), 51, 32),
+        expected_red
+    );
+    assert_eq!(
+        mesh_command_index_pixel(images[22].all(), 20, 32),
+        expected_green
+    );
+    for (index, attachments) in attachment_images.iter().enumerate() {
         let id_at = |x: usize, y: usize| {
             let offset = (y * 64 + x) * 4;
             u32::from_ne_bytes(attachments[1].all()[offset..offset + 4].try_into().unwrap())
@@ -2069,8 +2169,33 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             let offset = (y * 64 + x) * 4;
             f32::from_ne_bytes(attachments[2].all()[offset..offset + 4].try_into().unwrap())
         };
-        assert_eq!(id_at(51, 32), 3);
-        assert_eq!(depth_at(51, 32), 0.0);
+        // The standard triangle covers the ordinal ID-3 triangle at x=51 at
+        // the same depth. Less keeps the first writer, exposing draw order.
+        if index == 0 {
+            assert_eq!(
+                mesh_command_index_pixel(attachments[0].all(), 51, 32),
+                expected_green
+            );
+            assert_eq!(id_at(51, 32), 777);
+        } else {
+            assert_eq!(
+                mesh_command_index_pixel(attachments[0].all(), 51, 32),
+                expected_red
+            );
+            assert_eq!(id_at(51, 32), 3);
+        }
+        assert_eq!(depth_at(51, 32), 0.75);
+        // ID 2 is nearer than the ordinary surface and wins in either order.
+        assert_eq!(
+            mesh_command_index_pixel(attachments[0].all(), 38, 32),
+            expected_blue,
+            "frontmost logical ID/depth at x=38 is {}/{}",
+            id_at(38, 32),
+            depth_at(38, 32)
+        );
+        assert_eq!(id_at(38, 32), 2);
+        assert_eq!(depth_at(38, 32), 0.0);
+        // x=20 is outside every ordinal triangle and retains the ordinary draw.
         assert_eq!(
             mesh_command_index_pixel(attachments[0].all(), 20, 32),
             expected_green
