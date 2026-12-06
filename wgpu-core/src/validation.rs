@@ -1303,6 +1303,12 @@ pub struct StageIo {
     /// This must match the mesh shader's payload global.
     pub task_payload_size: Option<u32>,
 
+    /// Whether the preceding stage is a task shader, even when it has no payload.
+    pub has_task_shader: bool,
+
+    /// Whether a Task or Mesh shader in this pipeline consumes `DrawIndex`.
+    pub has_mesh_command_index: bool,
+
     /// If the prior was a mesh shader, whether it output
     /// [`BuiltIn::PrimitiveIndex`].
     ///
@@ -2167,6 +2173,13 @@ impl Interface {
                 return Err(StageError::MeshTopologyMismatch);
             }
         }
+        if shader_stage.to_naga() == naga::ShaderStage::Mesh
+            && inputs.has_task_shader
+            && has_draw_id
+        {
+            return Err(StageError::DrawIdError);
+        }
+
         if let Some(task_payload_size) = entry_point.task_payload_size {
             if task_payload_size > self.limits.max_task_payload_size {
                 return Err(StageError::TaskPayloadTooLarge {
@@ -2196,13 +2209,6 @@ impl Interface {
         {
             return Err(StageError::MissingPrimitiveIndex);
         }
-        if shader_stage.to_naga() == naga::ShaderStage::Mesh
-            && inputs.task_payload_size.is_some()
-            && has_draw_id
-        {
-            return Err(StageError::DrawIdError);
-        }
-
         if primitive_topology.is_none_or(|e| !e.is_triangles()) && has_per_vertex {
             return Err(StageError::PerVertexNotTriangles);
         }
@@ -2253,6 +2259,12 @@ impl Interface {
 
         Ok(StageIo {
             task_payload_size: entry_point.task_payload_size,
+            has_task_shader: shader_stage.to_naga() == naga::ShaderStage::Task,
+            has_mesh_command_index: inputs.has_mesh_command_index
+                || (matches!(
+                    shader_stage.to_naga(),
+                    naga::ShaderStage::Task | naga::ShaderStage::Mesh
+                ) && has_draw_id),
             varyings: outputs,
             primitive_index: if shader_stage.to_naga() == naga::ShaderStage::Mesh {
                 Some(this_stage_primitive_index)

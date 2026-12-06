@@ -1250,6 +1250,8 @@ pub struct RenderPipeline {
     /// Whether this is a mesh shader pipeline
     pub(crate) is_mesh: bool,
     pub(crate) has_task_shader: bool,
+    /// Whether this Metal mesh pipeline requires the bounded counted-ICB ordinal path.
+    pub(crate) uses_metal_mesh_command_index: bool,
 }
 
 impl Drop for RenderPipeline {
@@ -1330,6 +1332,7 @@ impl RenderPipeline {
             label,
             is_mesh: false,
             has_task_shader: false,
+            uses_metal_mesh_command_index: false,
         })
     }
 

@@ -165,7 +165,7 @@ pub fn features_to_naga_capabilities(
     );
     caps.set(
         Caps::DRAW_INDEX,
-        features.intersects(wgt::Features::SHADER_DRAW_INDEX),
+        features.contains(wgt::Features::SHADER_DRAW_INDEX),
     );
     caps.set(
         Caps::MEMORY_DECORATION_COHERENT,
@@ -201,6 +201,21 @@ pub fn create_validator(
     flags: naga::valid::ValidationFlags,
 ) -> naga::valid::Validator {
     let caps = features_to_naga_capabilities(features, downlevel);
+    naga::valid::Validator::new(flags, caps)
+}
+
+/// Create a validator for the Metal-only experimental mesh command index path.
+pub fn create_validator_with_mesh_task_draw_index(
+    features: wgt::Features,
+    downlevel: wgt::DownlevelFlags,
+    flags: naga::valid::ValidationFlags,
+    metal_mesh_command_index: bool,
+) -> naga::valid::Validator {
+    let mut caps = features_to_naga_capabilities(features, downlevel);
+    caps.set(
+        Caps::MESH_TASK_DRAW_INDEX,
+        metal_mesh_command_index && features.contains(wgt::Features::EXPERIMENTAL_MESH_SHADER),
+    );
     naga::valid::Validator::new(flags, caps)
 }
 

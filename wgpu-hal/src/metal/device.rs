@@ -1,4 +1,4 @@
-use alloc::{borrow::ToOwned as _, sync::Arc, vec::Vec};
+use alloc::{borrow::ToOwned as _, string::ToString as _, sync::Arc, vec::Vec};
 use core::{mem::align_of, ptr::NonNull, sync::atomic};
 
 use bytemuck::TransparentWrapper;
@@ -24,6 +24,10 @@ use objc2_metal::{
 use wgpu_sync::{Condvar, CondvarMutex};
 
 use super::{adapter::MAX_BUFFERS, conv, AttachmentInfo, PassthroughShader, ShaderModuleSource};
+
+fn reserve_metal_draw_index_buffer(buffer_count: u32) -> Option<u32> {
+    (buffer_count < MAX_BUFFERS).then_some(buffer_count)
+}
 use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
 
 type DeviceResult<T> = Result<T, crate::DeviceError>;
@@ -54,6 +58,21 @@ struct CompiledShader {
     sized_bindings: Vec<(naga::ResourceBinding, u32)>,
 
     immutable_buffer_mask: usize,
+    uses_draw_index: bool,
+}
+
+fn entry_point_uses_draw_index(module: &naga::Module, entry_point: &naga::EntryPoint) -> bool {
+    entry_point.function.arguments.iter().any(|argument| {
+        if argument.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::DrawIndex)) {
+            return true;
+        }
+        match module.types[argument.ty].inner {
+            naga::TypeInner::Struct { ref members, .. } => members.iter().any(|member| {
+                member.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::DrawIndex))
+            }),
+            _ => false,
+        }
+    })
 }
 
 fn create_stencil_desc(
@@ -308,6 +327,7 @@ impl super::Device {
                     .position(|ep| ep.stage == naga_stage && ep.name == stage.entry_point)
                     .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
                 let ep = &module.entry_points[ep_index];
+                let uses_draw_index = entry_point_uses_draw_index(&module, ep);
                 let translated_ep_name = info.entry_point_names[0]
                     .as_ref()
                     .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("{e}")))?;
@@ -388,6 +408,7 @@ impl super::Device {
                     wg_memory_sizes,
                     sized_bindings,
                     immutable_buffer_mask,
+                    uses_draw_index,
                 })
             }
             ShaderModuleSource::Passthrough(ref shader) => {
@@ -406,6 +427,7 @@ impl super::Device {
                     wg_memory_sizes: vec![],
                     sized_bindings: vec![],
                     immutable_buffer_mask: 0,
+                    uses_draw_index: false,
                 })
             }
         }
@@ -477,7 +499,8 @@ impl super::Device {
         let shared =
             super::AdapterShared::new(raw, &capabilities_query, wgt::InstanceFlags::empty());
         let counters = Arc::<wgt::HalCounters>::default();
-        let icb = super::icb::IcbContext::new(&shared, Arc::clone(&counters)).map(Arc::new);
+        let icb =
+            super::icb::IcbContext::new(&shared, features, Arc::clone(&counters)).map(Arc::new);
         super::Device {
             shared: Arc::new(shared),
             features,
@@ -1002,6 +1025,7 @@ impl crate::Device for super::Device {
             pc_limit: u32,
             sizes_buffer: Option<super::ResourceIndex>,
             need_sizes_buffer: bool,
+            draw_index_buffer: Option<super::ResourceIndex>,
             resources: naga::back::msl::BindingMap,
         }
 
@@ -1012,10 +1036,17 @@ impl crate::Device for super::Device {
             pc_limit: 0,
             sizes_buffer: None,
             need_sizes_buffer: false,
+            draw_index_buffer: None,
             resources: Default::default(),
         });
         let mut bind_group_infos = [const { None }; crate::MAX_BIND_GROUPS];
         let mut binding_array_length_map = naga::FastHashMap::default();
+        let command_local_group_layouts = desc
+            .bind_group_layouts
+            .iter()
+            .map(|layout| layout.map(|layout| Arc::clone(&layout.entries)))
+            .collect::<Vec<_>>()
+            .into();
 
         // First, place the immediates
         for info in stage_data.iter_mut() {
@@ -1143,6 +1174,19 @@ impl crate::Device for super::Device {
                 info.sizes_buffer = Some(info.counters.buffers);
                 info.counters.buffers += 1;
             }
+            if self
+                .features
+                .contains(wgt::Features::EXPERIMENTAL_MESH_SHADER)
+                && matches!(
+                    info.stage,
+                    naga::ShaderStage::Task | naga::ShaderStage::Mesh
+                )
+            {
+                if let Some(slot) = reserve_metal_draw_index_buffer(info.counters.buffers) {
+                    info.draw_index_buffer = Some(slot);
+                    info.counters.buffers += 1;
+                }
+            }
         }
 
         let immediates_infos = stage_data.map_ref(|info| {
@@ -1159,6 +1203,9 @@ impl crate::Device for super::Device {
             sizes_buffer: info
                 .sizes_buffer
                 .map(|buffer_index| buffer_index as naga::back::msl::Slot),
+            draw_index_buffer: info
+                .draw_index_buffer
+                .map(|buffer_index| buffer_index as naga::back::msl::Slot),
             resources: info.resources,
         });
 
@@ -1166,6 +1213,7 @@ impl crate::Device for super::Device {
 
         Ok(super::PipelineLayout {
             bind_group_infos,
+            command_local_group_layouts,
             immediates_infos,
             total_immediates: desc.immediate_size,
             per_stage_map,
@@ -1662,6 +1710,7 @@ impl crate::Device for super::Device {
                             immediates: desc.layout.immediates_infos.vs,
                             sizes_slot: desc.layout.per_stage_map.vs.sizes_buffer,
                             sized_bindings: vs.sized_bindings,
+                            draw_index_slot: None,
                             vertex_buffer_mappings: vertex_buffer_mappings.into(),
                             library: Some(vs.library),
                             raw_wg_size: MTLSize {
@@ -1756,6 +1805,10 @@ impl crate::Device for super::Device {
                             immediates: desc.layout.immediates_infos.ts,
                             sizes_slot: desc.layout.per_stage_map.ts.sizes_buffer,
                             sized_bindings: ts.sized_bindings,
+                            draw_index_slot: ts
+                                .uses_draw_index
+                                .then_some(desc.layout.per_stage_map.ts.draw_index_buffer)
+                                .flatten(),
                             vertex_buffer_mappings: Default::default(),
                             library: Some(ts.library),
                             raw_wg_size: ts.wg_size,
@@ -1785,6 +1838,10 @@ impl crate::Device for super::Device {
                             immediates: desc.layout.immediates_infos.ms,
                             sizes_slot: desc.layout.per_stage_map.ms.sizes_buffer,
                             sized_bindings: ms.sized_bindings,
+                            draw_index_slot: ms
+                                .uses_draw_index
+                                .then_some(desc.layout.per_stage_map.ms.draw_index_buffer)
+                                .flatten(),
                             vertex_buffer_mappings: Default::default(),
                             library: Some(ms.library),
                             raw_wg_size: ms.wg_size,
@@ -1828,6 +1885,7 @@ impl crate::Device for super::Device {
                         immediates: desc.layout.immediates_infos.fs,
                         sizes_slot: desc.layout.per_stage_map.fs.sizes_buffer,
                         sized_bindings: fs.sized_bindings,
+                        draw_index_slot: None,
                         vertex_buffer_mappings: Default::default(),
                         library: Some(fs.library),
                         raw_wg_size: MTLSize {
@@ -1932,6 +1990,30 @@ impl crate::Device for super::Device {
                     descriptor.setMaxVertexAmplificationCount(mv.get().count_ones() as usize)
                 };
             }
+            let uses_mesh_command_index = ts_info
+                .as_ref()
+                .is_some_and(|stage| stage.draw_index_slot.is_some())
+                || ms_info
+                    .as_ref()
+                    .is_some_and(|stage| stage.draw_index_slot.is_some());
+            if uses_mesh_command_index
+                && (!self
+                    .features
+                    .contains(wgt::Features::MULTI_DRAW_INDIRECT_COUNT)
+                    || !self.icb.as_ref().is_some_and(|icb| {
+                        icb.lowers_mesh_command_index()
+                            && desc.multiview_mask.is_none()
+                            && desc.layout.immediates_infos.ts.is_none()
+                            && desc.layout.immediates_infos.ms.is_none()
+                            && desc.layout.immediates_infos.fs.is_none()
+                    }))
+            {
+                return Err(crate::PipelineError::Linkage(
+                    wgt::ShaderStages::TASK | wgt::ShaderStages::MESH,
+                    "experimental mesh command ordinal ICB kernel, slots, or layout are unavailable"
+                        .to_string(),
+                ));
+            }
             // Direct draws always use `raw`, and the ICB-capable variant below
             // only executes multi-draws lowered to ICBs. Using the variant for
             // everything would break debugging under Metal's shader validation
@@ -1945,8 +2027,14 @@ impl crate::Device for super::Device {
             // untested.
             let request_icb_support = desc.multiview_mask.is_none()
                 && self.icb.as_ref().is_some_and(|icb| match descriptor {
-                    MetalGenericRenderPipelineDescriptor::Standard(_) => true,
-                    MetalGenericRenderPipelineDescriptor::Mesh(_) => icb.lowers_mesh_draws(),
+                    MetalGenericRenderPipelineDescriptor::Standard(_) => icb.executes_render_icbs(),
+                    MetalGenericRenderPipelineDescriptor::Mesh(_) => {
+                        if uses_mesh_command_index {
+                            icb.lowers_mesh_command_index()
+                        } else {
+                            icb.lowers_mesh_draws()
+                        }
+                    }
                 });
             // Create the pipeline from descriptor
             let create = |descriptor: &MetalGenericRenderPipelineDescriptor| match descriptor {
@@ -1994,6 +2082,7 @@ impl crate::Device for super::Device {
                 fs_info,
                 ts_info,
                 ms_info,
+                command_local_group_layouts: Arc::clone(&desc.layout.command_local_group_layouts),
                 raw_primitive_type,
                 raw_triangle_fill_mode,
                 raw_front_winding: conv::map_winding(desc.primitive.front_face),
@@ -2044,6 +2133,7 @@ impl crate::Device for super::Device {
                     wg_memory_sizes: vec![],
                     sized_bindings: vec![],
                     immutable_buffer_mask: 0,
+                    uses_draw_index: false,
                 }
             } else {
                 self.load_shader(
@@ -2067,6 +2157,7 @@ impl crate::Device for super::Device {
                 immediates: desc.layout.immediates_infos.cs,
                 sizes_slot: desc.layout.per_stage_map.cs.sizes_buffer,
                 sized_bindings: cs.sized_bindings,
+                draw_index_slot: None,
                 vertex_buffer_mappings: Default::default(),
                 raw_wg_size: cs.wg_size,
                 work_group_memory_sizes: cs.wg_memory_sizes,
@@ -2375,5 +2466,21 @@ impl crate::Device for super::Device {
         // TODO: see https://github.com/gfx-rs/wgpu/issues/7460
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reserve_metal_draw_index_buffer, MAX_BUFFERS};
+
+    #[test]
+    fn mesh_command_index_respects_the_metal_buffer_slot_limit() {
+        // The input count already includes argument-buffer bindings and any
+        // `_mslBufferSizes` table reserved by the pipeline layout.
+        assert_eq!(
+            reserve_metal_draw_index_buffer(MAX_BUFFERS - 1),
+            Some(MAX_BUFFERS - 1)
+        );
+        assert_eq!(reserve_metal_draw_index_buffer(MAX_BUFFERS), None);
     }
 }

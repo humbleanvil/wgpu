@@ -1656,7 +1656,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_buffer: &super::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         unsafe { self.prepare_draw(0, 0) };
         unsafe {
             self.list.as_ref().unwrap().ExecuteIndirect(
@@ -1668,6 +1668,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 count_offset,
             )
         }
+        Ok(())
     }
     unsafe fn draw_indexed_indirect_count(
         &mut self,
@@ -1676,7 +1677,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_buffer: &super::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         unsafe { self.prepare_draw(0, 0) };
         unsafe {
             self.list.as_ref().unwrap().ExecuteIndirect(
@@ -1688,6 +1689,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 count_offset,
             )
         }
+        Ok(())
     }
     unsafe fn draw_mesh_tasks_indirect_count(
         &mut self,
@@ -1696,7 +1698,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_buffer: &<Self::A as crate::Api>::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         self.prepare_dispatch([0; 3]);
         let cmd_list6: Direct3D12::ID3D12GraphicsCommandList6 =
             self.list.as_ref().unwrap().cast().unwrap();
@@ -1713,6 +1715,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 count_offset,
             );
         }
+        Ok(())
     }
 
     // compute

@@ -32,9 +32,9 @@ use crate::{
     },
     command, conv,
     device::{
-        bgl, create_validator, life::WaitIdleError, map_buffer, stage_compiler::StageCompiler,
-        AttachmentData, BufferMapPendingClosure, DeviceLostInvocation, MapMode,
-        MissingDownlevelFlags, MissingFeatures, RenderPassContext,
+        bgl, life::WaitIdleError, map_buffer, stage_compiler::StageCompiler, AttachmentData,
+        BufferMapPendingClosure, DeviceLostInvocation, MapMode, MissingDownlevelFlags,
+        MissingFeatures, RenderPassContext,
     },
     error::ErrorSink,
     hal_label,
@@ -454,6 +454,27 @@ impl Drop for Device {
             self.raw.destroy_fence(fence);
         }
     }
+}
+
+fn mesh_command_index_layout_supported(layout: &binding_model::PipelineLayout) -> bool {
+    let shader_stages =
+        wgt::ShaderStages::TASK | wgt::ShaderStages::MESH | wgt::ShaderStages::FRAGMENT;
+    layout.bind_group_layouts.iter().flatten().all(|bgl| {
+        bgl.entries.values().all(|entry| {
+            if !entry.visibility.intersects(shader_stages) {
+                return true;
+            }
+            match &entry.ty {
+                wgt::BindingType::Buffer { .. } => true,
+                wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler(_)
+                    if entry.count.is_some() =>
+                {
+                    true
+                }
+                _ => false,
+            }
+        })
+    })
 }
 
 impl Device {
@@ -2651,6 +2672,14 @@ impl Device {
                     self.features,
                     self.downlevel.flags,
                 );
+                let mut capabilities = capabilities;
+                capabilities.set(
+                    naga::valid::Capabilities::MESH_TASK_DRAW_INDEX,
+                    self.adapter_info().backend == wgt::Backend::Metal
+                        && self
+                            .features
+                            .contains(wgt::Features::EXPERIMENTAL_MESH_SHADER),
+                );
                 let mut options = naga::front::wgsl::Options::new();
                 options.capabilities = capabilities;
                 let mut frontend = naga::front::wgsl::Frontend::new_with_options(options);
@@ -2720,10 +2749,11 @@ impl Device {
                 None
             };
 
-        let info = create_validator(
+        let info = crate::device::create_validator_with_mesh_task_draw_index(
             self.features,
             self.downlevel.flags,
             naga::valid::ValidationFlags::all(),
+            self.adapter_info().backend == wgt::Backend::Metal,
         )
         .validate(&module)
         .map_err(|inner| {
@@ -5200,6 +5230,7 @@ impl Device {
             validated: validated_stages,
             ..
         } = compiler;
+        let has_mesh_command_index = io.has_mesh_command_index;
 
         let mut active_color_outputs = 0u64;
         if validated_stages.contains(wgt::ShaderStages::FRAGMENT) {
@@ -5238,6 +5269,23 @@ impl Device {
                 self.create_derived_pipeline_layout(entries, resources.immediates.size())?
             }
         };
+
+        let uses_metal_mesh_command_index = has_mesh_command_index
+            && self.adapter_info().backend == wgt::Backend::Metal
+            && self
+                .features
+                .contains(wgt::Features::EXPERIMENTAL_MESH_SHADER);
+        if uses_metal_mesh_command_index {
+            self.require_features(wgt::Features::MULTI_DRAW_INDIRECT_COUNT)?;
+            if pipeline_layout.immediate_size != 0
+                || !mesh_command_index_layout_supported(&pipeline_layout)
+            {
+                return Err(pipeline::CreatePipelineError::Internal {
+                    stage: wgt::ShaderStages::TASK | wgt::ShaderStages::MESH,
+                    message: "mesh command ordinal requires buffer resources, sampled texture/sampler arrays, and no immediate bytes".to_string(),
+                });
+            }
+        }
 
         let naga::valid::ImmediateUsage::Valid {
             slots: immediate_slots_required,
@@ -5416,6 +5464,7 @@ impl Device {
             tracking_data: TrackingData::new(self.tracker_indices.render_pipelines.clone()),
             is_mesh,
             has_task_shader,
+            uses_metal_mesh_command_index,
         };
 
         let pipeline = Arc::new(pipeline);

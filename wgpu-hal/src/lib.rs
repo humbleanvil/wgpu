@@ -315,6 +315,10 @@ use wgt::WasmNotSendSync;
 // - Compute
 // Task + Mesh + Fragment
 pub const MAX_CONCURRENT_SHADER_STAGES: usize = 3;
+
+/// Capacity bound for the pin-specific Metal mesh command-index experiment.
+#[doc(hidden)]
+pub const MAX_MESH_COMMAND_INDEX_COUNT: u32 = 4096;
 pub const MAX_ANISOTROPY: u8 = 16;
 pub const MAX_BIND_GROUPS: usize = 8;
 pub const MAX_VERTEX_BUFFERS: usize = 16;
@@ -1829,7 +1833,7 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
         count_buffer: &<Self::A as Api>::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    );
+    ) -> Result<(), DeviceError>;
     unsafe fn draw_indexed_indirect_count(
         &mut self,
         buffer: &<Self::A as Api>::Buffer,
@@ -1837,7 +1841,7 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
         count_buffer: &<Self::A as Api>::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    );
+    ) -> Result<(), DeviceError>;
     unsafe fn draw_mesh_tasks(
         &mut self,
         group_count_x: u32,
@@ -1861,7 +1865,7 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
         count_buffer: &<Self::A as Api>::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    );
+    ) -> Result<(), DeviceError>;
 
     /// Record any deferred setup work for indirect multi-draws of the most
     /// recently ended render pass into the current command buffer.

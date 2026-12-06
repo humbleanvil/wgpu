@@ -1462,6 +1462,19 @@ unsafe impl Send for RenderBundle {}
 unsafe impl Sync for RenderBundle {}
 
 impl RenderBundle {
+    pub(super) fn contains_draw_commands(&self) -> bool {
+        self.base.commands.iter().any(|command| {
+            matches!(
+                command,
+                ArcRenderCommand::Draw { .. }
+                    | ArcRenderCommand::DrawIndexed { .. }
+                    | ArcRenderCommand::DrawMeshTasks { .. }
+                    | ArcRenderCommand::DrawIndirect { .. }
+                    | ArcRenderCommand::MultiDrawIndirectCount { .. }
+            )
+        })
+    }
+
     pub(crate) fn state(&self) -> Result<&RenderBundleState, InvalidResourceError> {
         self.state
             .as_ref()
@@ -1897,6 +1910,10 @@ impl State {
     /// This should be further deduplicated with similar validation on render/compute passes.
     fn is_ready(&mut self, family: DrawCommandFamily) -> Result<(), DrawError> {
         if let Some(pipeline) = self.pipeline.as_ref() {
+            if pipeline.uses_metal_mesh_command_index {
+                return Err(DrawError::MeshCommandIndexRequiresCountedMultiDraw);
+            }
+
             self.binder
                 .check_compatibility(pipeline.as_ref(), &pipeline.late_sized_buffer_groups)?;
 

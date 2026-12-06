@@ -198,7 +198,7 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
         count_buffer: &dyn DynBuffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    );
+    ) -> Result<(), DeviceError>;
     /// Dynamic version of [CommandEncoder::draw_indexed_indirect_count]
     unsafe fn draw_indexed_indirect_count(
         &mut self,
@@ -207,7 +207,7 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
         count_buffer: &dyn DynBuffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    );
+    ) -> Result<(), DeviceError>;
     /// Dynamic version of [CommandEncoder::draw_mesh_tasks_indirect_count]
     unsafe fn draw_mesh_tasks_indirect_count(
         &mut self,
@@ -216,7 +216,7 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
         count_buffer: &dyn DynBuffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    );
+    ) -> Result<(), DeviceError>;
     unsafe fn encode_deferred_multi_draws(&mut self);
 
     /// Dynamic version of [CommandEncoder::begin_compute_pass]
@@ -617,12 +617,12 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         count_buffer: &dyn DynBuffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), DeviceError> {
         let buffer = buffer.expect_downcast_ref();
         let count_buffer = count_buffer.expect_downcast_ref();
         unsafe {
             C::draw_indirect_count(self, buffer, offset, count_buffer, count_offset, max_count)
-        };
+        }
     }
 
     unsafe fn draw_indexed_indirect_count(
@@ -632,7 +632,7 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         count_buffer: &dyn DynBuffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), DeviceError> {
         let buffer = buffer.expect_downcast_ref();
         let count_buffer = count_buffer.expect_downcast_ref();
         unsafe {
@@ -644,7 +644,7 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
                 count_offset,
                 max_count,
             )
-        };
+        }
     }
 
     unsafe fn draw_mesh_tasks_indirect_count(
@@ -654,7 +654,7 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
         count_buffer: &dyn DynBuffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), DeviceError> {
         let buffer = buffer.expect_downcast_ref();
         let count_buffer = count_buffer.expect_downcast_ref();
         unsafe {
@@ -666,7 +666,7 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
                 count_offset,
                 max_count,
             )
-        };
+        }
     }
 
     unsafe fn encode_deferred_multi_draws(&mut self) {

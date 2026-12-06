@@ -239,7 +239,8 @@ impl crate::CommandEncoder for CommandBuffer {
         count_buffer: &Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
+        Ok(())
     }
     unsafe fn draw_indexed_indirect_count(
         &mut self,
@@ -248,7 +249,8 @@ impl crate::CommandEncoder for CommandBuffer {
         count_buffer: &Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
+        Ok(())
     }
     unsafe fn draw_mesh_tasks_indirect_count(
         &mut self,
@@ -257,7 +259,8 @@ impl crate::CommandEncoder for CommandBuffer {
         count_buffer: &<Self::A as crate::Api>::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
+        Ok(())
     }
 
     // compute

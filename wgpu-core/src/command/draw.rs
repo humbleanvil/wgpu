@@ -63,6 +63,14 @@ pub enum DrawError {
         if *wanted_mesh_pipeline {"standard"} else {"mesh shader"},
     )]
     WrongPipelineType { wanted_mesh_pipeline: bool },
+    #[error("A pipeline reading the experimental mesh command ordinal requires counted mesh-task multi-draw")]
+    MeshCommandIndexRequiresCountedMultiDraw,
+    #[error("A render pass using the experimental mesh command ordinal cannot mix ordinal and ordinary draws")]
+    MeshCommandIndexMixedPass,
+    #[error(
+        "Mesh command-index multi-draw max_count {requested} exceeds the experiment limit {max}"
+    )]
+    MeshCommandIndexCountExceeded { requested: u32, max: u32 },
     #[error(transparent)]
     InvalidGroupSize(#[from] InvalidWorkgroupSizeError),
     #[error(

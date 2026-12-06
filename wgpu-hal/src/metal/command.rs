@@ -9,9 +9,9 @@ use objc2_metal::{
     MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLCounterDontSample,
     MTLDevice, MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLResidencySet, MTLResidencySetDescriptor, MTLSamplerState, MTLScissorRect, MTLSize,
-    MTLStoreAction, MTLTexture, MTLVertexAmplificationViewMapping, MTLViewport,
-    MTLVisibilityResultMode,
+    MTLResidencySet, MTLResidencySetDescriptor, MTLResource, MTLResourceOptions, MTLResourceUsage,
+    MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture,
+    MTLVertexAmplificationViewMapping, MTLViewport, MTLVisibilityResultMode,
 };
 
 use super::{
@@ -27,7 +27,7 @@ use smallvec::SmallVec;
 use wgpu_sync::atomic;
 
 // has to match `Temp::binding_sizes`
-const WORD_SIZE: usize = 4;
+pub(super) const WORD_SIZE: usize = 4;
 
 impl Default for super::CommandState {
     fn default() -> Self {
@@ -45,6 +45,9 @@ impl Default for super::CommandState {
             vertex_buffer_size_map: Default::default(),
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
+            command_local_buffers: Vec::new(),
+            command_local_unsupported_groups: Vec::new(),
+            command_local_group_layouts: Vec::new(),
         }
     }
 }
@@ -441,6 +444,9 @@ impl super::CommandState {
         self.stage_infos.cs.clear();
         self.stage_infos.ts.clear();
         self.stage_infos.ms.clear();
+        self.command_local_buffers.clear();
+        self.command_local_unsupported_groups.clear();
+        self.command_local_group_layouts.clear();
         self.immediates.clear();
     }
 
@@ -475,6 +481,169 @@ impl super::CommandState {
         } else {
             None
         }
+    }
+
+    /// Snapshot Task, Mesh and Fragment buffer slots for a non-inheriting
+    /// command-local mesh ICB. Binding arrays that Metal lowers through an
+    /// argument buffer are represented as ordinary buffer slots here.
+    fn record_command_local_bindings(
+        &mut self,
+        layout: &super::PipelineLayout,
+        group_index: u32,
+        group: &super::BindGroup,
+        dynamic_offsets: &[wgt::DynamicOffset],
+    ) {
+        self.command_local_buffers
+            .retain(|binding| binding.group != group_index);
+        self.command_local_unsupported_groups
+            .retain(|group| *group != group_index);
+        let mut supported = true;
+
+        for (stage, stage_id, counters, index_base) in [
+            (
+                naga::ShaderStage::Task,
+                0,
+                &group.counters.ts,
+                group.counters.vs.clone(),
+            ),
+            (
+                naga::ShaderStage::Mesh,
+                1,
+                &group.counters.ms,
+                super::ResourceData {
+                    buffers: group.counters.vs.buffers + group.counters.ts.buffers,
+                    textures: group.counters.vs.textures + group.counters.ts.textures,
+                    samplers: group.counters.vs.samplers + group.counters.ts.samplers,
+                },
+            ),
+            (
+                naga::ShaderStage::Fragment,
+                2,
+                &group.counters.fs,
+                super::ResourceData {
+                    buffers: group.counters.vs.buffers
+                        + group.counters.ts.buffers
+                        + group.counters.ms.buffers,
+                    textures: group.counters.vs.textures
+                        + group.counters.ts.textures
+                        + group.counters.ms.textures,
+                    samplers: group.counters.vs.samplers
+                        + group.counters.ts.samplers
+                        + group.counters.ms.samplers,
+                },
+            ),
+        ] {
+            supported &= counters.textures == 0 && counters.samplers == 0;
+            let resources = &layout.per_stage_map[stage].resources;
+            for index in 0..counters.buffers {
+                let resource = &group.buffers[(index_base.buffers + index) as usize];
+                let binding_location = match resource {
+                    super::BufferLikeResource::Buffer {
+                        binding_location, ..
+                    }
+                    | super::BufferLikeResource::StorageBindingArray {
+                        binding_location, ..
+                    } => *binding_location,
+                    super::BufferLikeResource::AccelerationStructure(_) => {
+                        supported = false;
+                        continue;
+                    }
+                };
+                let resource_binding = naga::ResourceBinding {
+                    group: group_index,
+                    binding: binding_location,
+                };
+                let Some(slot) = resources
+                    .get(&resource_binding)
+                    .and_then(|target| target.buffer)
+                else {
+                    supported = false;
+                    continue;
+                };
+                let (ptr, offset, size) = match resource {
+                    super::BufferLikeResource::Buffer {
+                        ptr,
+                        offset,
+                        dynamic_index,
+                        binding_size,
+                        ..
+                    } => {
+                        let mut effective_offset = *offset;
+                        if let Some(dynamic_index) = dynamic_index {
+                            let Some(dynamic_offset) = dynamic_offsets.get(*dynamic_index as usize)
+                            else {
+                                supported = false;
+                                continue;
+                            };
+                            effective_offset += u64::from(*dynamic_offset);
+                        }
+                        (*ptr, effective_offset, *binding_size)
+                    }
+                    super::BufferLikeResource::StorageBindingArray { ptr, .. } => (*ptr, 0, None),
+                    super::BufferLikeResource::AccelerationStructure(_) => unreachable!(),
+                };
+                let buffer = unsafe { ptr.as_ref() };
+                let uses = group
+                    .resources_to_use
+                    .get(&NonNull::from(buffer).cast())
+                    .map(|info| info.uses)
+                    .unwrap_or_else(|| {
+                        let entry = layout.command_local_group_layouts[group_index as usize]
+                            .as_ref()
+                            .and_then(|entries| {
+                                entries
+                                    .iter()
+                                    .find(|entry| entry.binding == binding_location)
+                            })
+                            .expect("command-local buffer has a bind group layout entry");
+                        if entry.count.is_some() {
+                            // Binding arrays use a buffer to hold GPU resource
+                            // IDs or addresses. The buffer itself is read even
+                            // when its elements are sampled or written.
+                            MTLResourceUsage::Read
+                        } else {
+                            conv::map_resource_usage(&entry.ty)
+                        }
+                    });
+                let base_address = buffer.gpuAddress();
+                let address = base_address.wrapping_add(offset);
+                log::debug!(
+                    target: "wgpu_hal::metal",
+                    "command-local buffer snapshot group={group_index} binding={binding_location} stage={stage_id} slot={slot} base={base_address:#x} offset={offset} address={address:#x} size={size:?} uses={uses:?}"
+                );
+                self.command_local_buffers.push(super::CommandLocalBuffer {
+                    group: group_index,
+                    binding: binding_location,
+                    stage: stage_id,
+                    slot: u32::from(slot),
+                    address,
+                    size,
+                    uses,
+                    raw: buffer.retain(),
+                });
+            }
+        }
+        if !supported {
+            self.command_local_unsupported_groups.push(group_index);
+        }
+    }
+
+    fn set_command_local_pipeline_layout(
+        &mut self,
+        layouts: &[Option<Arc<[wgt::BindGroupLayoutEntry]>>],
+    ) {
+        let compatible_prefix = self
+            .command_local_group_layouts
+            .iter()
+            .zip(layouts)
+            .take_while(|(old, new)| old == new)
+            .count() as u32;
+        self.command_local_buffers
+            .retain(|binding| binding.group < compatible_prefix);
+        self.command_local_unsupported_groups
+            .retain(|group| *group < compatible_prefix);
+        self.command_local_group_layouts.clear();
+        self.command_local_group_layouts.extend_from_slice(layouts);
     }
 }
 
@@ -1195,6 +1364,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     use_info.stages,
                 );
             }
+            if self
+                .icb
+                .as_ref()
+                .is_some_and(|context| context.lowers_mesh_command_index())
+            {
+                self.state.record_command_local_bindings(
+                    layout,
+                    group_index,
+                    group,
+                    dynamic_offsets,
+                );
+            }
         }
         if let Some(encoder) = compute_encoder {
             self.update_bind_group_state(
@@ -1318,6 +1499,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
+        self.state
+            .set_command_local_pipeline_layout(&pipeline.command_local_group_layouts);
         self.state.raw_primitive_type = pipeline.raw_primitive_type;
         self.state.render_pipeline = Some(pipeline.raw.clone());
         self.state.render_pipeline_icb = pipeline.icb_raw.clone();
@@ -1722,34 +1905,287 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn draw_indirect_count(
         &mut self,
-        _buffer: &super::Buffer,
-        _offset: wgt::BufferAddress,
-        _count_buffer: &super::Buffer,
-        _count_offset: wgt::BufferAddress,
-        _max_count: u32,
-    ) {
-        //TODO
+        buffer: &super::Buffer,
+        offset: wgt::BufferAddress,
+        count_buffer: &super::Buffer,
+        count_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), crate::DeviceError> {
+        if max_count == 0 {
+            return Ok(());
+        }
+        if unsafe {
+            self.defer_count_multi_draw_via_icb(
+                IcbDrawKind::Draw,
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            )
+        } {
+            return Ok(());
+        }
+        let words_per_draw = (size_of::<wgt::DrawIndirectArgs>() / WORD_SIZE) as u32;
+        let clamped = unsafe {
+            self.defer_clamped_count_args(
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+                words_per_draw,
+            )
+        }?;
+        let encoder = self.state.render.as_ref().unwrap();
+        let mut clamped_offset = 0;
+        for _ in 0..max_count {
+            unsafe {
+                encoder.drawPrimitives_indirectBuffer_indirectBufferOffset(
+                    self.state.raw_primitive_type,
+                    &clamped,
+                    clamped_offset,
+                )
+            };
+            clamped_offset += size_of::<wgt::DrawIndirectArgs>();
+        }
+        Ok(())
     }
     unsafe fn draw_indexed_indirect_count(
         &mut self,
-        _buffer: &super::Buffer,
-        _offset: wgt::BufferAddress,
-        _count_buffer: &super::Buffer,
-        _count_offset: wgt::BufferAddress,
-        _max_count: u32,
-    ) {
-        //TODO
+        buffer: &super::Buffer,
+        offset: wgt::BufferAddress,
+        count_buffer: &super::Buffer,
+        count_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), crate::DeviceError> {
+        if max_count == 0 {
+            return Ok(());
+        }
+        let kind = {
+            let index = self.state.index.as_ref().unwrap();
+            IcbDrawKind::DrawIndexed {
+                index_buffer: unsafe { index.buffer_ptr.as_ref() }.retain(),
+                index_offset: index.offset,
+                raw_index_type: index.raw_type,
+            }
+        };
+        if unsafe {
+            self.defer_count_multi_draw_via_icb(
+                kind,
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            )
+        } {
+            return Ok(());
+        }
+        let words_per_draw = (size_of::<wgt::DrawIndexedIndirectArgs>() / WORD_SIZE) as u32;
+        let clamped = unsafe {
+            self.defer_clamped_count_args(
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+                words_per_draw,
+            )
+        }?;
+        let encoder = self.state.render.as_ref().unwrap();
+        let index = self.state.index.as_ref().unwrap();
+        let mut clamped_offset = 0;
+        for _ in 0..max_count {
+            unsafe {
+                encoder.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                    self.state.raw_primitive_type,
+                    index.raw_type,
+                    index.buffer_ptr.as_ref(),
+                    index.offset as usize,
+                    &clamped,
+                    clamped_offset,
+                )
+            };
+            clamped_offset += size_of::<wgt::DrawIndexedIndirectArgs>();
+        }
+        Ok(())
     }
 
     unsafe fn draw_mesh_tasks_indirect_count(
         &mut self,
-        _buffer: &<Self::A as crate::Api>::Buffer,
-        _offset: wgt::BufferAddress,
-        _count_buffer: &<Self::A as crate::Api>::Buffer,
-        _count_offset: wgt::BufferAddress,
-        _max_count: u32,
-    ) {
-        unreachable!()
+        buffer: &<Self::A as crate::Api>::Buffer,
+        offset: wgt::BufferAddress,
+        count_buffer: &<Self::A as crate::Api>::Buffer,
+        count_offset: wgt::BufferAddress,
+        max_count: u32,
+    ) -> Result<(), crate::DeviceError> {
+        if max_count == 0 {
+            return Ok(());
+        }
+        let command_index = self
+            .state
+            .stage_infos
+            .ts
+            .draw_index_slot
+            .map(|slot| (0, u32::from(slot)))
+            .or_else(|| {
+                self.state
+                    .stage_infos
+                    .ms
+                    .draw_index_slot
+                    .map(|slot| (1, u32::from(slot)))
+            });
+        let kind = {
+            let ts = self.state.stage_infos.ts.raw_wg_size;
+            let ms = self.state.stage_infos.ms.raw_wg_size;
+            let threadgroup_sizes = [
+                ts.width as u32,
+                ts.height as u32,
+                ts.depth as u32,
+                ms.width as u32,
+                ms.height as u32,
+                ms.depth as u32,
+            ];
+            if let Some((index_stage, index_slot)) = command_index {
+                if !self.state.command_local_unsupported_groups.is_empty()
+                    || !self.state.immediates.is_empty()
+                {
+                    log::error!(
+                        target: "wgpu_hal::metal",
+                        "refusing mesh command-index multi-draw with unsupported bound resources or immediates"
+                    );
+                    return Err(crate::DeviceError::Unexpected);
+                }
+                let Some(index_bytes) = (max_count as usize).checked_mul(size_of::<u32>()) else {
+                    return Err(crate::DeviceError::OutOfMemory);
+                };
+                let Some(index_buffer) = self.shared.device.newBufferWithLength_options(
+                    index_bytes,
+                    MTLResourceOptions::StorageModePrivate,
+                ) else {
+                    log::error!(target: "wgpu_hal::metal", "mesh command-index buffer allocation failed");
+                    return Err(crate::DeviceError::OutOfMemory);
+                };
+                index_buffer.setLabel(
+                    self.shared
+                        .hal_label("wgpu mesh command ordinals")
+                        .as_deref(),
+                );
+
+                let mut buffers = self.state.command_local_buffers.clone();
+                log::debug!(
+                    target: "wgpu_hal::metal",
+                    "mesh command-index resource replay: {:?}",
+                    buffers
+                        .iter()
+                        .map(|binding| (
+                            binding.group,
+                            binding.binding,
+                            binding.stage,
+                            binding.slot,
+                            binding.size,
+                            binding.uses,
+                        ))
+                        .collect::<Vec<_>>(),
+                );
+                for (stage, stage_id) in [
+                    (naga::ShaderStage::Task, 0),
+                    (naga::ShaderStage::Mesh, 1),
+                    (naga::ShaderStage::Fragment, 2),
+                ] {
+                    let Some((slot, sizes)) = self
+                        .state
+                        .make_sizes_buffer_update(stage, &mut self.temp.binding_sizes)
+                    else {
+                        continue;
+                    };
+                    let byte_len = sizes.len() * WORD_SIZE;
+                    let Some(size_buffer) = self.shared.device.newBufferWithLength_options(
+                        byte_len,
+                        MTLResourceOptions::StorageModeShared,
+                    ) else {
+                        log::error!(target: "wgpu_hal::metal", "mesh command-index size-table allocation failed");
+                        return Err(crate::DeviceError::OutOfMemory);
+                    };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            sizes.as_ptr().cast::<u8>(),
+                            size_buffer.contents().cast::<u8>().as_ptr(),
+                            byte_len,
+                        );
+                    }
+                    let size =
+                        wgt::BufferSize::new(byte_len as u64).expect("non-empty MSL size table");
+                    let address = size_buffer.gpuAddress();
+                    buffers.push(super::CommandLocalBuffer {
+                        group: u32::MAX,
+                        binding: u32::MAX,
+                        stage: stage_id,
+                        slot: u32::from(slot),
+                        address,
+                        size: Some(size),
+                        uses: MTLResourceUsage::Read,
+                        raw: size_buffer,
+                    });
+                }
+
+                IcbDrawKind::DrawMeshTasksIndexed {
+                    threadgroup_sizes,
+                    buffers,
+                    index_stage,
+                    index_slot,
+                    index_buffer,
+                }
+            } else {
+                IcbDrawKind::DrawMeshTasks { threadgroup_sizes }
+            }
+        };
+        let ordinal_pipeline = matches!(&kind, IcbDrawKind::DrawMeshTasksIndexed { .. });
+        if unsafe {
+            self.defer_count_multi_draw_via_icb(
+                kind,
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+            )
+        } {
+            return Ok(());
+        }
+        if ordinal_pipeline {
+            log::error!(
+                target: "wgpu_hal::metal",
+                "refusing mesh command-index multi-draw because the bounded ICB request is unavailable"
+            );
+            return Err(crate::DeviceError::Unexpected);
+        }
+        let words_per_draw = (size_of::<wgt::DispatchIndirectArgs>() / WORD_SIZE) as u32;
+        let clamped = unsafe {
+            self.defer_clamped_count_args(
+                buffer,
+                offset,
+                count_buffer,
+                count_offset,
+                max_count,
+                words_per_draw,
+            )
+        }?;
+        let encoder = self.state.render.as_ref().unwrap();
+        let mut clamped_offset = 0;
+        for _ in 0..max_count {
+            unsafe {
+                encoder.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    &clamped,
+                    clamped_offset,
+                    self.state.stage_infos.ts.raw_wg_size,
+                    self.state.stage_infos.ms.raw_wg_size,
+                )
+            };
+            clamped_offset += size_of::<wgt::DispatchIndirectArgs>();
+        }
+        Ok(())
     }
 
     unsafe fn encode_deferred_multi_draws(&mut self) {

@@ -164,6 +164,9 @@ pub struct EntryPointResources {
     /// one for the size of each bound buffer that contains a runtime array,
     /// in order of [`crate::GlobalVariable`] declarations.
     pub sizes_buffer: Option<Slot>,
+
+    /// Metal buffer slot used to supply `draw_index` to task and mesh stages.
+    pub draw_index_buffer: Option<Slot>,
 }
 
 pub type EntryPointResourceMap = alloc::collections::BTreeMap<String, EntryPointResources>;
@@ -267,6 +270,8 @@ pub enum EntryPointError {
     MissingImmediateData,
     #[error("mapping for sizes buffer is missing")]
     MissingSizesBuffer,
+    #[error("mapping for draw index buffer is missing")]
+    MissingDrawIndexBuffer,
 }
 
 /// Points in the MSL code where we might emit a pipeline input or output.
@@ -634,6 +639,12 @@ impl Options {
             None => Err(EntryPointError::MissingSizesBuffer),
         }
     }
+
+    fn resolve_draw_index_buffer(&self, ep: &crate::EntryPoint) -> Result<Slot, EntryPointError> {
+        self.get_entry_point_resources(ep)
+            .and_then(|res| res.draw_index_buffer)
+            .ok_or(EntryPointError::MissingDrawIndexBuffer)
+    }
 }
 
 impl ResolvedBinding {
@@ -886,8 +897,8 @@ pub fn supported_capabilities() -> crate::valid::Capabilities {
         | Caps::STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING
         | Caps::COOPERATIVE_MATRIX
         | Caps::PER_VERTEX
+        | Caps::MESH_TASK_DRAW_INDEX
         // No RAY_TRACING_PIPELINE
-        // No DRAW_INDEX
         // No MEMORY_DECORATION_VOLATILE
         | Caps::MEMORY_DECORATION_COHERENT
         | Caps::LINEAR_INTERPOLATION

@@ -1394,7 +1394,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_buffer: &super::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         let stride = size_of::<wgt::DrawIndirectArgs>() as u32;
         match self.device.extension_fns.draw_indirect_count {
             Some(ref t) => {
@@ -1412,6 +1412,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
             None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
         }
+        Ok(())
     }
     unsafe fn draw_indexed_indirect_count(
         &mut self,
@@ -1420,7 +1421,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_buffer: &super::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         let stride = size_of::<wgt::DrawIndexedIndirectArgs>() as u32;
         match self.device.extension_fns.draw_indirect_count {
             Some(ref t) => {
@@ -1438,6 +1439,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
             None => panic!("Feature `DRAW_INDIRECT_COUNT` not enabled"),
         }
+        Ok(())
     }
     unsafe fn draw_mesh_tasks_indirect_count(
         &mut self,
@@ -1446,7 +1448,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_buffer: &super::Buffer,
         count_offset: wgt::BufferAddress,
         max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         if self.device.extension_fns.draw_indirect_count.is_none() {
             panic!("Feature `DRAW_INDIRECT_COUNT` not enabled");
         }
@@ -1465,6 +1467,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         } else {
             panic!("Feature `MESH_SHADING` not enabled");
         }
+        Ok(())
     }
 
     // compute

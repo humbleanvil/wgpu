@@ -656,6 +656,7 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     blend_constant: OptionalState,
     stencil_reference: u32,
     pipeline: Option<Arc<RenderPipeline>>,
+    draw_mode: Option<RenderPassDrawMode>,
     index: IndexState,
     vertex: VertexState,
 
@@ -667,8 +668,26 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     active_pipeline_statistics_query: Option<(Arc<QuerySet>, u32)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderPassDrawMode {
+    Ordinary,
+    MeshCommandOrdinal,
+}
+
 impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
-    fn is_ready(&self, family: DrawCommandFamily) -> Result<(), DrawError> {
+    fn is_ready(&mut self, family: DrawCommandFamily) -> Result<(), DrawError> {
+        self.is_ready_with_counted_mesh_index(family, false)
+    }
+
+    fn is_ready_counted(&mut self, family: DrawCommandFamily) -> Result<(), DrawError> {
+        self.is_ready_with_counted_mesh_index(family, true)
+    }
+
+    fn is_ready_with_counted_mesh_index(
+        &mut self,
+        family: DrawCommandFamily,
+        counted_mesh_index: bool,
+    ) -> Result<(), DrawError> {
         if let Some(pipeline) = self.pipeline.as_ref() {
             self.pass
                 .binder
@@ -703,6 +722,11 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
                     wanted_mesh_pipeline: !pipeline.is_mesh,
                 });
             }
+            if pipeline.uses_metal_mesh_command_index
+                && !(counted_mesh_index && family == DrawCommandFamily::DrawMeshTasks)
+            {
+                return Err(DrawError::MeshCommandIndexRequiresCountedMultiDraw);
+            }
             if !self
                 .pass
                 .immediate_state
@@ -715,10 +739,23 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
                         .difference(self.pass.immediate_state.immediate_slots_set),
                 });
             }
-            Ok(())
+            self.record_draw_mode(pipeline.uses_metal_mesh_command_index)
         } else {
             Err(DrawError::MissingPipeline(pass::MissingPipeline))
         }
+    }
+
+    fn record_draw_mode(&mut self, uses_mesh_command_ordinal: bool) -> Result<(), DrawError> {
+        let mode = if uses_mesh_command_ordinal {
+            RenderPassDrawMode::MeshCommandOrdinal
+        } else {
+            RenderPassDrawMode::Ordinary
+        };
+        if self.draw_mode.is_some_and(|previous| previous != mode) {
+            return Err(DrawError::MeshCommandIndexMixedPass);
+        }
+        self.draw_mode = Some(mode);
+        Ok(())
     }
 
     fn flush_immediates(&mut self) {
@@ -953,6 +990,12 @@ pub enum RenderPassErrorInner {
     MissingFeatures(#[from] MissingFeatures),
     #[error(transparent)]
     MissingDownlevelFlags(#[from] MissingDownlevelFlags),
+    #[error(
+        "Indirect draw count buffer offset {offset:?} is not a multiple of {alignment}",
+        offset = .0,
+        alignment = wgt::INDIRECT_BUFFER_OFFSET_ALIGNMENT
+    )]
+    UnalignedIndirectCountBufferOffset(BufferAddress),
     #[error("Indirect draw count of {count_bytes} bytes starting at {begin_count_offset} would overrun buffer of size {count_buffer_size}")]
     IndirectCountBufferOverrun {
         count_bytes: u64,
@@ -1090,6 +1133,7 @@ impl WebGpuError for RenderPassError {
             | RenderPassErrorInner::MismatchedResolveTextureFormat { .. }
             | RenderPassErrorInner::InvalidDepthOps
             | RenderPassErrorInner::InvalidStencilOps
+            | RenderPassErrorInner::UnalignedIndirectCountBufferOffset(..)
             | RenderPassErrorInner::IndirectCountBufferOverrun { .. }
             | RenderPassErrorInner::ResourceUsageCompatibility(..)
             | RenderPassErrorInner::IncompatibleBundleReadOnlyDepthStencil { .. }
@@ -2333,6 +2377,7 @@ pub(super) fn encode_render_pass(
             blend_constant: OptionalState::Unused,
             stencil_reference: 0,
             pipeline: None,
+            draw_mode: None,
             index: IndexState::default(),
             vertex: VertexState::default(),
 
@@ -3224,7 +3269,7 @@ fn multi_draw_indirect(
     indirect_buffer.check_usage(BufferUsages::INDIRECT)?;
     indirect_buffer.check_destroyed(state.pass.base.snatch_guard)?;
 
-    if !offset.is_multiple_of(4) {
+    if !offset.is_multiple_of(wgt::INDIRECT_BUFFER_OFFSET_ALIGNMENT) {
         return Err(RenderCommandError::UnalignedIndirectBufferOffset(offset).into());
     }
 
@@ -3403,7 +3448,23 @@ fn multi_draw_indirect_count(
         count_buffer.error_ident()
     );
 
-    state.is_ready(family)?;
+    if family == DrawCommandFamily::DrawMeshTasks {
+        state.is_ready_counted(family)?;
+        if state
+            .pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.uses_metal_mesh_command_index)
+            && max_count > hal::MAX_MESH_COMMAND_INDEX_COUNT
+        {
+            return Err(DrawError::MeshCommandIndexCountExceeded {
+                requested: max_count,
+                max: hal::MAX_MESH_COMMAND_INDEX_COUNT,
+            }
+            .into());
+        }
+    } else {
+        state.is_ready(family)?;
+    }
     state.flush_vertex_buffers()?;
     state.flush_bindings()?;
     state.flush_immediates();
@@ -3446,8 +3507,13 @@ fn multi_draw_indirect_count(
     count_buffer.check_usage(BufferUsages::INDIRECT)?;
     let count_raw = count_buffer.try_raw(state.pass.base.snatch_guard)?;
 
-    if !offset.is_multiple_of(4) {
+    if !offset.is_multiple_of(wgt::INDIRECT_BUFFER_OFFSET_ALIGNMENT) {
         return Err(RenderCommandError::UnalignedIndirectBufferOffset(offset).into());
+    }
+    if !count_buffer_offset.is_multiple_of(wgt::INDIRECT_BUFFER_OFFSET_ALIGNMENT) {
+        return Err(RenderPassErrorInner::UnalignedIndirectCountBufferOffset(
+            count_buffer_offset,
+        ));
     }
 
     let args_size = match stride.checked_mul(u64::from(max_count)) {
@@ -3490,31 +3556,46 @@ fn multi_draw_indirect_count(
 
     match family {
         DrawCommandFamily::Draw => unsafe {
-            state.pass.base.raw_encoder.draw_indirect_count(
-                indirect_raw,
-                offset,
-                count_raw,
-                count_buffer_offset,
-                max_count,
-            );
+            state
+                .pass
+                .base
+                .raw_encoder
+                .draw_indirect_count(
+                    indirect_raw,
+                    offset,
+                    count_raw,
+                    count_buffer_offset,
+                    max_count,
+                )
+                .map_err(DeviceError::from_hal)?;
         },
         DrawCommandFamily::DrawIndexed => unsafe {
-            state.pass.base.raw_encoder.draw_indexed_indirect_count(
-                indirect_raw,
-                offset,
-                count_raw,
-                count_buffer_offset,
-                max_count,
-            );
+            state
+                .pass
+                .base
+                .raw_encoder
+                .draw_indexed_indirect_count(
+                    indirect_raw,
+                    offset,
+                    count_raw,
+                    count_buffer_offset,
+                    max_count,
+                )
+                .map_err(DeviceError::from_hal)?;
         },
         DrawCommandFamily::DrawMeshTasks => unsafe {
-            state.pass.base.raw_encoder.draw_mesh_tasks_indirect_count(
-                indirect_raw,
-                offset,
-                count_raw,
-                count_buffer_offset,
-                max_count,
-            );
+            state
+                .pass
+                .base
+                .raw_encoder
+                .draw_mesh_tasks_indirect_count(
+                    indirect_raw,
+                    offset,
+                    count_raw,
+                    count_buffer_offset,
+                    max_count,
+                )
+                .map_err(DeviceError::from_hal)?;
         },
     }
     Ok(())
@@ -3528,6 +3609,9 @@ fn execute_bundle(
 ) -> Result<(), RenderPassErrorInner> {
     api_log!("RenderPass::execute_bundle {}", bundle.error_ident());
 
+    if bundle.contains_draw_commands() {
+        state.record_draw_mode(false)?;
+    }
     let bundle = state.pass.base.tracker.bundles.insert_single(bundle);
 
     let bundle_state = bundle.state()?;

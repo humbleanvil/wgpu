@@ -390,4 +390,5 @@ impl WebGpuError for MissingDownlevelFlags {
 }
 
 pub use wgpu_naga_bridge::create_validator;
+pub use wgpu_naga_bridge::create_validator_with_mesh_task_draw_index;
 pub use wgpu_naga_bridge::features_to_naga_capabilities;

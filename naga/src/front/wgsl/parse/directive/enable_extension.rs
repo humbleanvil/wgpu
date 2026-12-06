@@ -326,7 +326,7 @@ impl ImplementedEnableExtension {
             Self::WgpuCooperativeMatrix => C::COOPERATIVE_MATRIX,
             Self::WgpuRayTracingPipeline => C::RAY_TRACING_PIPELINE,
             Self::WgpuRayTracingInvocationReorder => C::RAY_TRACING_INVOCATION_REORDER,
-            Self::DrawIndex => C::DRAW_INDEX,
+            Self::DrawIndex => C::DRAW_INDEX.union(C::MESH_TASK_DRAW_INDEX),
             Self::PrimitiveIndex => C::PRIMITIVE_INDEX,
             Self::WgpuPerVertex => C::PER_VERTEX,
             Self::WgpuBindingArray => C::BUFFER_BINDING_ARRAY

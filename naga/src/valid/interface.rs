@@ -273,6 +273,16 @@ impl VaryingContext<'_> {
                     | Bi::SubgroupId
                     | Bi::SubgroupSize
                     | Bi::SubgroupInvocationId => Capabilities::SUBGROUP,
+                    Bi::DrawIndex if matches!(ep.stage, St::Task | St::Mesh) => {
+                        if self
+                            .capabilities
+                            .contains(Capabilities::MESH_TASK_DRAW_INDEX)
+                        {
+                            Capabilities::MESH_TASK_DRAW_INDEX
+                        } else {
+                            Capabilities::DRAW_INDEX
+                        }
+                    }
                     Bi::DrawIndex => Capabilities::DRAW_INDEX,
                     _ => Capabilities::empty(),
                 };
@@ -300,7 +310,8 @@ impl VaryingContext<'_> {
                     ),
                     Bi::DrawIndex => (
                         // Always allowed in task/vertex stage. Allowed in mesh stage if there is no task stage in the pipeline.
-                        (self.stage == St::Vertex
+                        ((self.stage == St::Vertex
+                            && self.capabilities.contains(Capabilities::DRAW_INDEX))
                             || self.stage == St::Task
                             || (self.stage == St::Mesh && !self.has_task_payload))
                             && !self.output,

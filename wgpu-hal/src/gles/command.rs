@@ -1194,7 +1194,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _count_buffer: &super::Buffer,
         _count_offset: wgt::BufferAddress,
         _max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         unreachable!()
     }
     unsafe fn draw_indexed_indirect_count(
@@ -1204,7 +1204,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _count_buffer: &super::Buffer,
         _count_offset: wgt::BufferAddress,
         _max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         unreachable!()
     }
     unsafe fn draw_mesh_tasks_indirect_count(
@@ -1214,7 +1214,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _count_buffer: &<Self::A as crate::Api>::Buffer,
         _count_offset: wgt::BufferAddress,
         _max_count: u32,
-    ) {
+    ) -> Result<(), crate::DeviceError> {
         unreachable!()
     }
 

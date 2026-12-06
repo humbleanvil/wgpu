@@ -7635,6 +7635,9 @@ template <typename A>
                     let Some(binding) = binding else {
                         continue;
                     };
+                    if *binding == crate::Binding::BuiltIn(crate::BuiltIn::DrawIndex) {
+                        continue;
+                    }
                     let name = match *name_key {
                         NameKey::StructMember(..) => &flattened_member_names[name_key],
                         _ => &self.names[name_key],
@@ -7885,6 +7888,7 @@ template <typename A>
 
             // Then pass the remaining arguments not included in the varyings
             // struct.
+            let mut draw_index_values = Vec::new();
             for &(ref name_key, ty, binding) in flattened_arguments.iter() {
                 let binding = match binding {
                     Some(&crate::Binding::BuiltIn(crate::BuiltIn::Barycentric { .. })) => continue,
@@ -7907,6 +7911,21 @@ template <typename A>
                     access: crate::StorageAccess::empty(),
                     first_time: false,
                 };
+
+                if binding == &crate::Binding::BuiltIn(crate::BuiltIn::DrawIndex) {
+                    let slot = options
+                        .resolve_draw_index_buffer(ep)
+                        .map_err(|error| Error::GenericValidation(error.to_string()))?;
+                    let buffer_name = self.namer.call(&format!("{name}CommandIndex"));
+                    args.push(EntryPointArgument {
+                        ty_name: "const device uint*".to_string(),
+                        name: buffer_name.clone(),
+                        binding: format!(" [[buffer({slot})]]"),
+                        init: None,
+                    });
+                    draw_index_values.push((name.clone(), buffer_name));
+                    continue;
+                }
 
                 match *binding {
                     crate::Binding::BuiltIn(crate::BuiltIn::VertexIndex) => {
@@ -8275,6 +8294,14 @@ template <typename A>
 
             // end of the entry point argument list
             writeln!(self.out, ") {{")?;
+
+            for (name, buffer_name) in draw_index_values {
+                writeln!(
+                    self.out,
+                    "{}const uint {name} = *{buffer_name};",
+                    back::INDENT
+                )?;
+            }
 
             // Starting the function body.
             if do_vertex_pulling {

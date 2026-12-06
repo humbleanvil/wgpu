@@ -1107,6 +1107,7 @@ struct ImmediateDataInfo {
 #[derive(Debug)]
 pub struct PipelineLayout {
     bind_group_infos: [Option<BindGroupLayoutInfo>; crate::MAX_BIND_GROUPS],
+    command_local_group_layouts: Arc<[Option<Arc<[wgt::BindGroupLayoutEntry]>>]>,
     immediates_infos: MultiStageData<Option<ImmediateDataInfo>>,
     total_immediates: u32,
     per_stage_map: MultiStageResources,
@@ -1219,6 +1220,9 @@ struct PipelineStageInfo {
     /// See `device::CompiledShader::sized_bindings` for more details.
     sized_bindings: Vec<(naga::ResourceBinding, u32)>,
 
+    /// Metal buffer slot for the first-active-stage mesh command ordinal.
+    draw_index_slot: Option<naga::back::msl::Slot>,
+
     /// Info on all bound vertex buffers, shared with the pipeline.
     vertex_buffer_mappings: Arc<[naga::back::msl::VertexBufferMapping]>,
 
@@ -1238,6 +1242,7 @@ impl Default for PipelineStageInfo {
             immediates: Default::default(),
             sizes_slot: Default::default(),
             sized_bindings: Default::default(),
+            draw_index_slot: Default::default(),
             vertex_buffer_mappings: Default::default(),
             raw_wg_size: MTLSize {
                 width: 0,
@@ -1254,6 +1259,7 @@ impl PipelineStageInfo {
         self.immediates = None;
         self.sizes_slot = None;
         self.sized_bindings.clear();
+        self.draw_index_slot = None;
         self.vertex_buffer_mappings = Default::default();
         self.library = None;
         self.work_group_memory_sizes.clear();
@@ -1269,6 +1275,7 @@ impl PipelineStageInfo {
         self.sizes_slot = other.sizes_slot;
         self.sized_bindings.clear();
         self.sized_bindings.extend_from_slice(&other.sized_bindings);
+        self.draw_index_slot = other.draw_index_slot;
         self.vertex_buffer_mappings = Arc::clone(&other.vertex_buffer_mappings);
         self.library = Some(other.library.as_ref().unwrap().clone());
         self.raw_wg_size = other.raw_wg_size;
@@ -1289,6 +1296,7 @@ pub struct RenderPipeline {
     fs_info: Option<PipelineStageInfo>,
     ts_info: Option<PipelineStageInfo>,
     ms_info: Option<PipelineStageInfo>,
+    command_local_group_layouts: Arc<[Option<Arc<[wgt::BindGroupLayoutEntry]>>]>,
     raw_primitive_type: MTLPrimitiveType,
     raw_triangle_fill_mode: MTLTriangleFillMode,
     raw_front_winding: MTLWinding,
@@ -1416,6 +1424,26 @@ struct CommandState {
 
     /// Timer query that should be executed when the next pass starts.
     pending_timer_queries: Vec<(QuerySet, u32)>,
+
+    /// Currently bound Task, Mesh and Fragment buffer slots for the
+    /// non-inheriting ordinal mesh ICB path.
+    command_local_buffers: Vec<CommandLocalBuffer>,
+    command_local_unsupported_groups: Vec<u32>,
+    command_local_group_layouts: Vec<Option<Arc<[wgt::BindGroupLayoutEntry]>>>,
+}
+
+/// A retained Metal buffer slot snapshot used to build non-inheriting mesh
+/// ICB commands. Buffer slots include MSL argument buffers for binding arrays.
+#[derive(Clone, Debug)]
+pub(super) struct CommandLocalBuffer {
+    pub group: u32,
+    pub binding: u32,
+    pub stage: u32,
+    pub slot: u32,
+    pub address: u64,
+    pub size: Option<wgt::BufferSize>,
+    pub uses: MTLResourceUsage,
+    pub raw: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must
@@ -1431,7 +1459,7 @@ pub struct CommandEncoder {
     /// during render-pass recording, encoded (into the command buffer wgpu-core
     /// schedules before the pass) by
     /// [`encode_deferred_multi_draws`](crate::CommandEncoder::encode_deferred_multi_draws).
-    deferred_multi_draws: Vec<icb::IcbGenerationRequest>,
+    deferred_multi_draws: Vec<icb::DeferredMultiDraw>,
     /// Objects that must stay alive until the command buffers recorded by this
     /// encoder finish executing; drained into the next finished
     /// [`CommandBuffer`] so submission keep-alive doesn't depend on

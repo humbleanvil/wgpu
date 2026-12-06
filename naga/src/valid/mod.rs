@@ -229,6 +229,8 @@ bitflags::bitflags! {
         /// Only useful together with [`Capabilities::RAY_TRACING_PIPELINE`], since
         /// hit objects exist only in ray tracing pipeline stages.
         const RAY_TRACING_INVOCATION_REORDER = 1 << 46;
+        /// Support for the experimental first-active-stage mesh command index.
+        const MESH_TASK_DRAW_INDEX = 1 << 47;
 
         // Free flag slot at 1 << 28
     }
