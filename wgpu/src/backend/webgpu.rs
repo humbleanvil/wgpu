@@ -2049,6 +2049,10 @@ impl dispatch::DeviceInterface for WebDevice {
             .get_or_init(|| map_wgt_features(self.inner.features()))
     }
 
+    fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        None
+    }
+
     fn limits(&self) -> crate::Limits {
         self.cached_properties
             .limits

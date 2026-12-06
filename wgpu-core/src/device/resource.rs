@@ -478,6 +478,12 @@ fn mesh_command_index_layout_supported(layout: &binding_model::PipelineLayout) -
 }
 
 impl Device {
+    /// Backend-qualified limit for counted mesh-command ordinals. `None`
+    /// means this device cannot lower the command family to bounded ICBs.
+    pub fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        self.raw.mesh_command_index_count_limit()
+    }
+
     pub fn features(&self) -> &wgt::Features {
         &self.features
     }

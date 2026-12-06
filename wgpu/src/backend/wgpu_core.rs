@@ -984,6 +984,10 @@ impl dispatch::DeviceInterface for CoreDevice {
         *self.wgpu_device.features()
     }
 
+    fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        self.wgpu_device.mesh_command_index_count_limit()
+    }
+
     fn limits(&self) -> crate::Limits {
         self.wgpu_device.limits().clone()
     }

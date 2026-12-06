@@ -948,6 +948,14 @@ pub trait Adapter: WasmNotSendSync {
 pub trait Device: WasmNotSendSync {
     type A: Api;
 
+    /// Return the complete mesh-command-ordinal multi-draw limit when the
+    /// backend can lower that command family to bounded indirect command
+    /// buffers. The value includes both the backend's per-ICB memory bound and
+    /// its hard command-index limit. Other backends return `None`.
+    fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        None
+    }
+
     /// Creates a new buffer.
     ///
     /// The initial usage is `wgt::BufferUses::empty()`.

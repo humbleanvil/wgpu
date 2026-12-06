@@ -678,6 +678,42 @@ impl IcbContext {
     pub(super) fn lowers_mesh_command_index(&self) -> bool {
         self.executes_render_icbs && self.pipelines.mesh_indexed.is_some()
     }
+
+    /// The largest complete mesh-ordinal multi-draw accepted by this device,
+    /// using the same sampled command size and byte bound as ICB allocation.
+    pub(super) fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        if !self.lowers_mesh_command_index() {
+            return None;
+        }
+        mesh_command_index_count_limit(
+            self.bytes_per_command[usize::from(ICB_KIND_MESH_INDEXED)],
+        )
+    }
+}
+
+fn mesh_command_index_count_limit(bytes_per_command: u64) -> Option<u32> {
+    if bytes_per_command == 0 {
+        return None;
+    }
+    let count = max_commands_per_icb(bytes_per_command).min(crate::MAX_MESH_COMMAND_INDEX_COUNT);
+    (count > 0).then_some(count)
+}
+
+fn max_commands_per_icb(bytes_per_command: u64) -> u32 {
+    u32::try_from(ICB_MAX_BYTES / bytes_per_command.max(1)).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod mesh_command_index_tests {
+    use super::{mesh_command_index_count_limit, ICB_MAX_BYTES};
+
+    #[test]
+    fn ordinal_limit_uses_sampled_bytes_and_experiment_cap() {
+        assert_eq!(mesh_command_index_count_limit(1), Some(4096));
+        assert_eq!(mesh_command_index_count_limit(ICB_MAX_BYTES), Some(1));
+        assert_eq!(mesh_command_index_count_limit(ICB_MAX_BYTES + 1), None);
+        assert_eq!(mesh_command_index_count_limit(0), None);
+    }
 }
 
 /// Bytes Metal allocates per command in ICBs of `kind_tag`, measured from a
@@ -835,8 +871,8 @@ impl super::CommandEncoder {
         // Metal sizes every command for the full inherited state, so a large
         // draw count is a large allocation on every GPU (see `ICB_MAX_BYTES`).
         let kind_tag = kind.tag();
-        let bytes_per_command = context.bytes_per_command[usize::from(kind_tag)].max(1);
-        let max_commands = u32::try_from(ICB_MAX_BYTES / bytes_per_command).unwrap_or(u32::MAX);
+        let bytes_per_command = context.bytes_per_command[usize::from(kind_tag)];
+        let max_commands = max_commands_per_icb(bytes_per_command);
         if draw_count > max_commands {
             return None;
         }

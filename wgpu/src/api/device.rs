@@ -131,6 +131,14 @@ impl Device {
         self.inner.limits()
     }
 
+    /// Returns the complete command limit for the experimental mesh
+    /// command-ordinal counted multi-draw path, when the backend supports it.
+    /// The limit includes the backend's bounded indirect-command memory cap.
+    #[must_use]
+    pub fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        self.inner.mesh_command_index_count_limit()
+    }
+
     /// Returns whether this adapter may present to the passed surface.
     pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         self.inner.is_surface_supported(&surface.inner)

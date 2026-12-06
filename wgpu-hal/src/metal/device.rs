@@ -2458,6 +2458,12 @@ impl crate::Device for super::Device {
         to_extend.extend_from_slice(bytemuck::bytes_of(&Desc::wrap(temp)))
     }
 
+    fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        self.icb
+            .as_ref()
+            .and_then(|icb| icb.mesh_command_index_count_limit())
+    }
+
     fn get_internal_counters(&self) -> wgt::HalCounters {
         self.counters.as_ref().clone()
     }

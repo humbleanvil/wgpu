@@ -18,6 +18,9 @@ use super::{
 };
 
 pub trait DynDevice: DynResource {
+    /// Dynamic version of [Device::mesh_command_index_count_limit].
+    fn mesh_command_index_count_limit(&self) -> Option<u32>;
+
     /// Dynamic version of [Device::create_buffer]
     unsafe fn create_buffer(
         &self,
@@ -233,6 +236,10 @@ pub trait DynDevice: DynResource {
 }
 
 impl<D: Device + DynResource> DynDevice for D {
+    fn mesh_command_index_count_limit(&self) -> Option<u32> {
+        D::mesh_command_index_count_limit(self)
+    }
+
     unsafe fn create_buffer(
         &self,
         desc: &BufferDescriptor,
