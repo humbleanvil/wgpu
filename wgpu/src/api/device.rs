@@ -140,9 +140,16 @@ impl Device {
     }
 
     /// Returns whether counted mesh-command-index draws can share a render
-    /// pass with supported ordinary single draws on this device. The result is
-    /// independent of the maximum command count returned by
+    /// pass with ordinary single draws on this device. When `true`, the
+    /// supported ordinary draws are direct and single-indirect standard
+    /// vertex/indexed draws, and direct and single-indirect mesh-task draws,
+    /// including task-plus-mesh pipelines. The query is independent of the
+    /// maximum command count returned by
     /// [`mesh_command_index_count_limit`](Self::mesh_command_index_count_limit).
+    ///
+    /// Bundles, ordinary multi-draw commands, and ordinary pipelines with
+    /// immediate data remain incompatible with counted mesh-command-index
+    /// draws in one render pass.
     #[must_use]
     pub fn supports_mesh_command_index_mixed_draws(&self) -> bool {
         self.inner.supports_mesh_command_index_mixed_draws()

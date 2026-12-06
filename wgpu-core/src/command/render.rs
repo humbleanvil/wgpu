@@ -657,6 +657,7 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     stencil_reference: u32,
     pipeline: Option<Arc<RenderPipeline>>,
     draw_mode: Option<RenderPassDrawMode>,
+    supports_mesh_command_index_mixed_draws: bool,
     index: IndexState,
     vertex: VertexState,
 
@@ -757,23 +758,14 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
                 .as_ref()
                 .and_then(|pipeline| pipeline.layout().ok())
                 .is_some_and(|layout| layout.immediate_size != 0);
-            let supports_mixed_draws = self
-                .pass
-                .base
-                .device
-                .raw()
-                .supports_mesh_command_index_mixed_draws();
-            if has_immediate_data || !supports_mixed_draws {
-                if self.draw_mode == Some(RenderPassDrawMode::Ordinal) {
-                    return Err(DrawError::MeshCommandIndexMixedPass);
-                }
-                self.draw_mode = Some(RenderPassDrawMode::Incompatible);
+            if has_immediate_data || !self.supports_mesh_command_index_mixed_draws {
+                self.record_incompatible_mode()?;
             }
         }
         Ok(())
     }
 
-    fn record_unqualified_multi_draw(&mut self) -> Result<(), DrawError> {
+    fn record_incompatible_mode(&mut self) -> Result<(), DrawError> {
         if self.draw_mode == Some(RenderPassDrawMode::Ordinal) {
             return Err(DrawError::MeshCommandIndexMixedPass);
         }
@@ -2394,6 +2386,8 @@ pub(super) fn encode_render_pass(
             .set_size(indices.textures.size());
 
         let mut debug_scope_depth = 0;
+        let supports_mesh_command_index_mixed_draws =
+            device.raw().supports_mesh_command_index_mixed_draws();
 
         let mut state = State {
             pipeline_flags: PipelineFlags::empty(),
@@ -2401,6 +2395,7 @@ pub(super) fn encode_render_pass(
             stencil_reference: 0,
             pipeline: None,
             draw_mode: None,
+            supports_mesh_command_index_mixed_draws,
             index: IndexState::default(),
             vertex: VertexState::default(),
 
@@ -3275,7 +3270,7 @@ fn multi_draw_indirect(
 
     state.is_ready(family)?;
     if count > 1 {
-        state.record_unqualified_multi_draw()?;
+        state.record_incompatible_mode()?;
     }
     state.flush_vertex_buffers()?;
     state.flush_bindings()?;
@@ -3496,7 +3491,7 @@ fn multi_draw_indirect_count(
         .as_ref()
         .is_some_and(|pipeline| pipeline.uses_metal_mesh_command_index)
     {
-        state.record_unqualified_multi_draw()?;
+        state.record_incompatible_mode()?;
     }
     state.flush_vertex_buffers()?;
     state.flush_bindings()?;
@@ -3643,10 +3638,7 @@ fn execute_bundle(
     api_log!("RenderPass::execute_bundle {}", bundle.error_ident());
 
     if bundle.contains_draw_commands() {
-        if state.draw_mode == Some(RenderPassDrawMode::Ordinal) {
-            return Err(DrawError::MeshCommandIndexMixedPass.into());
-        }
-        state.draw_mode = Some(RenderPassDrawMode::Incompatible);
+        state.record_incompatible_mode()?;
     }
     let bundle = state.pass.base.tracker.bundles.insert_single(bundle);
 
