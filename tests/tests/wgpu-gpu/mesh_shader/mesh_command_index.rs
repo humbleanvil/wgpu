@@ -1549,6 +1549,8 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         .iter()
         .map(|texture| ReadbackBuffers::new(device, texture))
         .collect::<Vec<_>>();
+    let layout_shrink_target = mesh_command_index_target(device);
+    let layout_shrink_readback = ReadbackBuffers::new(device, &layout_shrink_target);
     let attachment_readbacks = attachment_targets
         .iter()
         .map(|attachments| {
@@ -1692,8 +1694,11 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     );
     // The compatible groups survive an ordinary-to-ordinal pipeline layout
     // shrink when no ordinary draw has run in this ordinal-only pass.
+    // Dynamic offset 256 selects producer row 16 (logical/material ID 3), and
+    // offset 768 isolates diagnostics. Args 112 plus counts 12 select one
+    // non-empty command, so only its red triangle should reach this target.
     {
-        let view = targets[5].create_view(&Default::default());
+        let view = layout_shrink_target.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ordinal-only compatible pipeline layout shrink"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1718,6 +1723,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         pass.set_pipeline(&task_pipeline);
         pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 112, &count_buffer, 12, 4);
     }
+    layout_shrink_readback.copy_from(device, &mut encoder, &layout_shrink_target);
     mesh_command_index_direct_pass(&mut encoder, &ordinary_pipeline, groups, &targets[4]);
     let mixed_draws = [
         (
@@ -2013,6 +2019,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(mesh_layout);
     drop(direct_resource_layout);
     drop(targets);
+    drop(layout_shrink_target);
     drop(attachment_targets);
 
     ctx.async_poll(wgpu::PollType::wait_indefinitely())
@@ -2032,6 +2039,9 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     for readback in &readbacks {
         images.push(readback.retrieve(&ctx, wgpu::TextureAspect::All).await);
     }
+    let layout_shrink_image = layout_shrink_readback
+        .retrieve(&ctx, wgpu::TextureAspect::All)
+        .await;
     let mut attachment_images = Vec::with_capacity(attachment_readbacks.len());
     for readbacks in &attachment_readbacks {
         attachment_images.push([
@@ -2160,6 +2170,18 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         mesh_command_index_pixel(images[22].all(), 20, 32),
         expected_green
     );
+    assert_eq!(
+        mesh_command_index_pixel(layout_shrink_image.all(), 51, 32),
+        expected_red,
+        "wide dynamic binding selects logical/material ID 3 at x=51"
+    );
+    for (x, y) in [(38, 32), (20, 32), (26, 32), (51, 16)] {
+        assert_eq!(
+            mesh_command_index_pixel(layout_shrink_image.all(), x, y),
+            expected_clear,
+            "wide dynamic binding leaves unrelated sample ({x}, {y}) clear"
+        );
+    }
     for (index, attachments) in attachment_images.iter().enumerate() {
         let id_at = |x: usize, y: usize| {
             let offset = (y * 64 + x) * 4;
