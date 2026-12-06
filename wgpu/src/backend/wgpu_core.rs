@@ -988,6 +988,10 @@ impl dispatch::DeviceInterface for CoreDevice {
         self.wgpu_device.mesh_command_index_count_limit()
     }
 
+    fn supports_mesh_command_index_mixed_draws(&self) -> bool {
+        self.wgpu_device.supports_mesh_command_index_mixed_draws()
+    }
+
     fn limits(&self) -> crate::Limits {
         self.wgpu_device.limits().clone()
     }

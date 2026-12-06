@@ -670,8 +670,8 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RenderPassDrawMode {
-    Ordinary,
-    MeshCommandOrdinal,
+    Ordinal,
+    Incompatible,
 }
 
 impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
@@ -746,15 +746,38 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
     }
 
     fn record_draw_mode(&mut self, uses_mesh_command_ordinal: bool) -> Result<(), DrawError> {
-        let mode = if uses_mesh_command_ordinal {
-            RenderPassDrawMode::MeshCommandOrdinal
+        if uses_mesh_command_ordinal {
+            if self.draw_mode == Some(RenderPassDrawMode::Incompatible) {
+                return Err(DrawError::MeshCommandIndexMixedPass);
+            }
+            self.draw_mode = Some(RenderPassDrawMode::Ordinal);
         } else {
-            RenderPassDrawMode::Ordinary
-        };
-        if self.draw_mode.is_some_and(|previous| previous != mode) {
+            let has_immediate_data = self
+                .pipeline
+                .as_ref()
+                .and_then(|pipeline| pipeline.layout().ok())
+                .is_some_and(|layout| layout.immediate_size != 0);
+            let supports_mixed_draws = self
+                .pass
+                .base
+                .device
+                .raw()
+                .supports_mesh_command_index_mixed_draws();
+            if has_immediate_data || !supports_mixed_draws {
+                if self.draw_mode == Some(RenderPassDrawMode::Ordinal) {
+                    return Err(DrawError::MeshCommandIndexMixedPass);
+                }
+                self.draw_mode = Some(RenderPassDrawMode::Incompatible);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_unqualified_multi_draw(&mut self) -> Result<(), DrawError> {
+        if self.draw_mode == Some(RenderPassDrawMode::Ordinal) {
             return Err(DrawError::MeshCommandIndexMixedPass);
         }
-        self.draw_mode = Some(mode);
+        self.draw_mode = Some(RenderPassDrawMode::Incompatible);
         Ok(())
     }
 
@@ -3251,6 +3274,9 @@ fn multi_draw_indirect(
     );
 
     state.is_ready(family)?;
+    if count > 1 {
+        state.record_unqualified_multi_draw()?;
+    }
     state.flush_vertex_buffers()?;
     state.flush_bindings()?;
     state.flush_immediates();
@@ -3465,6 +3491,13 @@ fn multi_draw_indirect_count(
     } else {
         state.is_ready(family)?;
     }
+    if !state
+        .pipeline
+        .as_ref()
+        .is_some_and(|pipeline| pipeline.uses_metal_mesh_command_index)
+    {
+        state.record_unqualified_multi_draw()?;
+    }
     state.flush_vertex_buffers()?;
     state.flush_bindings()?;
     state.flush_immediates();
@@ -3610,7 +3643,10 @@ fn execute_bundle(
     api_log!("RenderPass::execute_bundle {}", bundle.error_ident());
 
     if bundle.contains_draw_commands() {
-        state.record_draw_mode(false)?;
+        if state.draw_mode == Some(RenderPassDrawMode::Ordinal) {
+            return Err(DrawError::MeshCommandIndexMixedPass.into());
+        }
+        state.draw_mode = Some(RenderPassDrawMode::Incompatible);
     }
     let bundle = state.pass.base.tracker.bundles.insert_single(bundle);
 

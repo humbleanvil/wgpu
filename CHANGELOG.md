@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Added/New Features
+
+#### General
+
+- Add `Device::supports_mesh_command_index_mixed_draws()` to report whether counted mesh-command-index draws can share a render pass with supported ordinary single draws. The capability is independent of the counted command limit.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes

@@ -484,6 +484,10 @@ impl Device {
         self.raw.mesh_command_index_count_limit()
     }
 
+    pub fn supports_mesh_command_index_mixed_draws(&self) -> bool {
+        self.raw.supports_mesh_command_index_mixed_draws()
+    }
+
     pub fn features(&self) -> &wgt::Features {
         &self.features
     }

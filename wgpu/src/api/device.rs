@@ -139,6 +139,15 @@ impl Device {
         self.inner.mesh_command_index_count_limit()
     }
 
+    /// Returns whether counted mesh-command-index draws can share a render
+    /// pass with supported ordinary single draws on this device. The result is
+    /// independent of the maximum command count returned by
+    /// [`mesh_command_index_count_limit`](Self::mesh_command_index_count_limit).
+    #[must_use]
+    pub fn supports_mesh_command_index_mixed_draws(&self) -> bool {
+        self.inner.supports_mesh_command_index_mixed_draws()
+    }
+
     /// Returns whether this adapter may present to the passed surface.
     pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
         self.inner.is_surface_supported(&surface.inner)

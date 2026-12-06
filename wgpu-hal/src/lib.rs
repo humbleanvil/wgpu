@@ -956,6 +956,12 @@ pub trait Device: WasmNotSendSync {
         None
     }
 
+    /// Whether this device supports an ordinary single draw in a render pass
+    /// containing counted mesh-command-index draws.
+    fn supports_mesh_command_index_mixed_draws(&self) -> bool {
+        false
+    }
+
     /// Creates a new buffer.
     ///
     /// The initial usage is `wgt::BufferUses::empty()`.

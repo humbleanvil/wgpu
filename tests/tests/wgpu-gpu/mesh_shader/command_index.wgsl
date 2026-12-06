@@ -20,6 +20,7 @@ struct TaskPayload {
 struct VertexOutput {
     @builtin(position) position: vec4f,
     @location(0) @interpolate(flat) material_id: u32,
+    @location(1) @interpolate(flat) logical_id: u32,
 }
 
 struct PrimitiveOutput {
@@ -56,6 +57,9 @@ fn write_mesh(logical_id: u32, material_id: u32) {
     mesh_output.vertices[0].material_id = material_id;
     mesh_output.vertices[1].material_id = material_id;
     mesh_output.vertices[2].material_id = material_id;
+    mesh_output.vertices[0].logical_id = logical_id;
+    mesh_output.vertices[1].logical_id = logical_id;
+    mesh_output.vertices[2].logical_id = logical_id;
     mesh_output.primitives[0].indices = vec3u(0, 1, 2);
 }
 
@@ -67,6 +71,16 @@ fn task_indexed(@builtin(draw_index) command_index: u32) -> @builtin(mesh_task_s
     let record = mesh_records[command_index];
     diagnostics[command_index] = record_count;
     diagnostics[4u + command_index] = record.logical_id;
+    payload.logical_id = record.logical_id;
+    payload.material_id = record.material_id;
+    return vec3u(1, 1, 1);
+}
+
+@task
+@payload(payload)
+@workgroup_size(1)
+fn task_plain() -> @builtin(mesh_task_size) vec3u {
+    let record = mesh_records[3u];
     payload.logical_id = record.logical_id;
     payload.material_id = record.material_id;
     return vec3u(1, 1, 1);
@@ -102,4 +116,26 @@ fn fragment_main(vertex: VertexOutput) -> @location(0) vec4f {
         material_samplers[0],
         vec2f(0.5, 0.5));
     return sampled * frame.multiplier;
+}
+
+@fragment
+fn fragment_blue(_vertex: VertexOutput) -> @location(0) vec4f {
+    return vec4f(0.0, 0.0, 1.0, 1.0);
+}
+
+struct FragmentIdOutput {
+    @location(0) color: vec4f,
+    @location(1) logical_id: u32,
+}
+
+@fragment
+fn fragment_id(vertex: VertexOutput) -> FragmentIdOutput {
+    let sampled = textureSample(
+        materials[vertex.material_id],
+        material_samplers[0],
+        vec2f(0.5, 0.5));
+    var output: FragmentIdOutput;
+    output.color = sampled * frame.multiplier;
+    output.logical_id = vertex.logical_id;
+    return output;
 }

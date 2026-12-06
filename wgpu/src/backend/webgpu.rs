@@ -2053,6 +2053,10 @@ impl dispatch::DeviceInterface for WebDevice {
         None
     }
 
+    fn supports_mesh_command_index_mixed_draws(&self) -> bool {
+        false
+    }
+
     fn limits(&self) -> crate::Limits {
         self.cached_properties
             .limits
