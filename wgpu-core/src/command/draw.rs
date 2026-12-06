@@ -65,7 +65,7 @@ pub enum DrawError {
     WrongPipelineType { wanted_mesh_pipeline: bool },
     #[error("A pipeline reading the experimental mesh command ordinal requires counted mesh-task multi-draw")]
     MeshCommandIndexRequiresCountedMultiDraw,
-    #[error("A render pass using the experimental mesh command ordinal cannot mix ordinal and ordinary draws")]
+    #[error("A render pass using the experimental mesh command ordinal contains an unsupported combination of draw modes")]
     MeshCommandIndexMixedPass,
     #[error(
         "Mesh command-index multi-draw max_count {requested} exceeds the experiment limit {max}"

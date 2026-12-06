@@ -319,6 +319,7 @@ pub(super) enum IcbDrawKind {
 /// `encode_deferred_multi_draws`.
 pub(super) struct IcbGenerationRequest {
     kind: IcbDrawKind,
+    pipeline_state: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     /// The ICB, with its argument buffer already encoded at draw time; its
     /// capacity is at least `draw_count`.
     allocation: IcbAllocation,
@@ -486,6 +487,7 @@ struct PooledIcb {
 pub(super) struct IcbExecutionResources {
     context: Arc<IcbContext>,
     allocation: Option<IcbAllocation>,
+    _pipeline_state: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     /// Clamped arguments, freed with the command buffer rather than pooled.
     _extra: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
 }
@@ -685,9 +687,7 @@ impl IcbContext {
         if !self.lowers_mesh_command_index() {
             return None;
         }
-        mesh_command_index_count_limit(
-            self.bytes_per_command[usize::from(ICB_KIND_MESH_INDEXED)],
-        )
+        mesh_command_index_count_limit(self.bytes_per_command[usize::from(ICB_KIND_MESH_INDEXED)])
     }
 }
 
@@ -741,7 +741,7 @@ fn sample_bytes_per_command(device: &ProtocolObject<dyn MTLDevice>, kind_tag: u8
 /// multi-draws on the per-draw loop) instead of a draw.
 pub(super) fn icb_descriptor(kind_tag: u8) -> Retained<MTLIndirectCommandBufferDescriptor> {
     let descriptor = MTLIndirectCommandBufferDescriptor::new();
-    descriptor.setInheritPipelineState(true);
+    descriptor.setInheritPipelineState(kind_tag != ICB_KIND_MESH_INDEXED);
     descriptor.setInheritBuffers(kind_tag != ICB_KIND_MESH_INDEXED);
     match kind_tag {
         ICB_KIND_DRAW => {
@@ -826,6 +826,8 @@ impl super::CommandEncoder {
             return None;
         }
         let icb_pipeline_state = self.state.render_pipeline_icb.clone()?;
+        let pipeline_state = matches!(&kind, IcbDrawKind::DrawMeshTasksIndexed { .. })
+            .then(|| icb_pipeline_state.clone());
 
         let (argument_encoder, label) = match kind {
             IcbDrawKind::Draw => (
@@ -924,6 +926,17 @@ impl super::CommandEncoder {
             }
         };
 
+        if let Some(pipeline_state) = pipeline_state.as_ref() {
+            unsafe {
+                argument_encoder
+                    .encoder
+                    .setArgumentBuffer_offset(Some(&allocation.argument_buffer), 0);
+                argument_encoder
+                    .encoder
+                    .setRenderPipelineState_atIndex(Some(pipeline_state), 1);
+            }
+        }
+
         let (command_local_table, command_local_buffers, command_local_binding_count) =
             if let IcbDrawKind::DrawMeshTasksIndexed { ref buffers, .. } = kind {
                 let binding_count = u32::try_from(buffers.len()).ok()?;
@@ -957,6 +970,7 @@ impl super::CommandEncoder {
 
         let request = IcbGenerationRequest {
             kind,
+            pipeline_state,
             allocation,
             args_buffer: buffer.raw.clone(),
             args_offset: offset,
@@ -1471,6 +1485,7 @@ impl super::CommandEncoder {
         self.deferred_multi_draw_resources
             .extend(self.deferred_multi_draws.drain(..).map(|draw| match draw {
                 DeferredMultiDraw::Icb(request) | DeferredMultiDraw::IcbCount { request, .. } => {
+                    let pipeline_state = request.pipeline_state.clone();
                     let mut extra = request
                         .command_local_buffers
                         .iter()
@@ -1488,12 +1503,14 @@ impl super::CommandEncoder {
                     IcbExecutionResources {
                         context: context.clone(),
                         allocation: Some(request.allocation),
+                        _pipeline_state: pipeline_state,
                         _extra: extra,
                     }
                 }
                 DeferredMultiDraw::ClampedArgs { dst_buffer, .. } => IcbExecutionResources {
                     context: context.clone(),
                     allocation: None,
+                    _pipeline_state: None,
                     _extra: alloc::vec![dst_buffer],
                 },
             }));

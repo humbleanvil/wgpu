@@ -9,6 +9,7 @@ using namespace metal;
 
 struct WgpuIcbArguments {
     command_buffer icb [[id(0)]];
+    render_pipeline_state pipeline_state [[id(1)]];
 };
 
 struct WgpuDispatchIndirectArgs {
@@ -62,6 +63,7 @@ kernel void wgpu_generate_mesh_mdi_icb_indexed(
         return;
     }
 
+    cmd.set_render_pipeline_state(icb_args.pipeline_state);
     for (uint i = 0; i < binding_count; ++i) {
         const WgpuCommandLocalBinding binding = bindings[i];
         switch (binding.stage) {

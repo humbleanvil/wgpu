@@ -10,6 +10,23 @@ fn set_args(byte_offset: u32, x: u32, y: u32, z: u32) {
     args[word + 2u] = z;
 }
 
+fn set_draw_args(byte_offset: u32, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+    let word = byte_offset / 4u;
+    args[word] = vertex_count;
+    args[word + 1u] = instance_count;
+    args[word + 2u] = first_vertex;
+    args[word + 3u] = first_instance;
+}
+
+fn set_indexed_draw_args(byte_offset: u32, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    let word = byte_offset / 4u;
+    args[word] = index_count;
+    args[word + 1u] = instance_count;
+    args[word + 2u] = first_index;
+    args[word + 3u] = bitcast<u32>(base_vertex);
+    args[word + 4u] = first_instance;
+}
+
 @compute @workgroup_size(1)
 fn generate_args() {
     let main_ids = array<u32, 4>(3u, 0u, 2u, 1u);
@@ -48,6 +65,8 @@ fn generate_args() {
     set_args(124u, 1u, 1u, 1u);
     set_args(136u, 1u, 1u, 1u);
     set_args(148u, 1u, 1u, 1u);
+    set_draw_args(0u, 3u, 1u, 0u, 0u);
+    set_indexed_draw_args(160u, 3u, 1u, 0u, 0, 0u);
     counts[0] = 3u;
     counts[1] = 4u;
     counts[2] = 0u;

@@ -2464,6 +2464,12 @@ impl crate::Device for super::Device {
             .and_then(|icb| icb.mesh_command_index_count_limit())
     }
 
+    fn supports_mesh_command_index_mixed_draws(&self) -> bool {
+        self.icb
+            .as_ref()
+            .is_some_and(|icb| icb.lowers_mesh_command_index())
+    }
+
     fn get_internal_counters(&self) -> wgt::HalCounters {
         self.counters.as_ref().clone()
     }
