@@ -103,6 +103,48 @@ fn mesh_command_index_blue_depth_pipeline(
     })
 }
 
+fn mesh_command_index_msaa_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_mesh_pipeline(&wgpu::MeshPipelineDescriptor {
+        label: Some("mesh command ordinal with resolve attachment"),
+        layout: Some(layout),
+        task: Some(wgpu::TaskState {
+            module: shader,
+            entry_point: Some("task_indexed"),
+            compilation_options: Default::default(),
+        }),
+        mesh: wgpu::MeshState {
+            module: shader,
+            entry_point: Some("mesh_with_task"),
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: 4,
+            ..Default::default()
+        },
+        multiview: None,
+        cache: None,
+    })
+}
+
 fn mesh_command_index_mrt_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -1114,6 +1156,52 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
                 ty: BindingType::Sampler(SamplerBindingType::Filtering),
                 count: NonZeroU32::new(1),
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
     let mesh_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1150,6 +1238,29 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         ],
         immediate_size: 0,
     });
+    let suffix_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("later fragment uniform group shifts ordinal handle slots"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(16),
+            },
+            count: None,
+        }],
+    });
+    let wide_ordinal_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ordinal layout with later fragment buffer shifting handle slots"),
+        bind_group_layouts: &[
+            Some(&frame_layout),
+            Some(&material_layout),
+            Some(&mesh_layout),
+            Some(&suffix_layout),
+        ],
+        immediate_size: 0,
+    });
 
     let frame_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("camera frame constants"),
@@ -1162,6 +1273,19 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
             resource: frame_buffer.as_entire_binding(),
+        }],
+    });
+    let suffix_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("later fragment uniform for ordinal slot transition"),
+        contents: bytemuck::cast_slice(&[0.0f32; 4]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let suffix_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("later fragment group for ordinal slot transition"),
+        layout: &suffix_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: suffix_buffer.as_entire_binding(),
         }],
     });
 
@@ -1219,6 +1343,217 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         mipmap_filter: wgpu::MipmapFilterMode::Nearest,
         ..Default::default()
     });
+    let direct_mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("direct mask linear sampler distinct from material sampler"),
+        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+    let direct_mask = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nonuniform direct mask for ordinal resource replay"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &direct_mask,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[255, 255, 255, 255, 0, 0, 0, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let direct_mask_view = direct_mask.create_view(&Default::default());
+    let replacement_direct_mask = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("replacement nonuniform direct mask for ordinal resource replay"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &replacement_direct_mask,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[0, 0, 0, 255, 255, 255, 255, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let replacement_direct_mask_view = replacement_direct_mask.create_view(&Default::default());
+    let ordinal_winner = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("direct Rgba32Uint winner payload for ordinal resource replay"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &ordinal_winner,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&[1u32, 2, 3, 0x8000_0001]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let ordinal_winner_view = ordinal_winner.create_view(&Default::default());
+    let mismatched_winner = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("same canonical winner with mismatched physical work and triangle"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Uint,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &mismatched_winner,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&[1u32, 2, 99, 0x8000_0007]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let mismatched_winner_view = mismatched_winner.create_view(&Default::default());
+    let shadow_array = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("direct depth 2D array for ordinal resource replay"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+    let shadow_layer_views = [0, 1].map(|base_array_layer| {
+        shadow_array.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+    });
+    let shadow_array_view = shadow_array.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(2),
+        ..Default::default()
+    });
+    let field_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("direct unfilterable 3D field for ordinal resource replay"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &field_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&[0.75f32]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let field_texture_view = field_texture.create_view(&Default::default());
     let material_view_refs = material_views.iter().collect::<Vec<_>>();
     let sampler_refs = [&sampler];
     let material_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1232,6 +1567,94 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: BindingResource::SamplerArray(&sampler_refs),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(&direct_mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(&direct_mask_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(&ordinal_winner_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::TextureView(&shadow_array_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(&field_texture_view),
+            },
+        ],
+    });
+    let mismatched_winner_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("material resources with same-ID mismatched winner payload"),
+        layout: &material_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureViewArray(&material_view_refs),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::SamplerArray(&sampler_refs),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(&direct_mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(&direct_mask_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(&mismatched_winner_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::TextureView(&shadow_array_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(&field_texture_view),
+            },
+        ],
+    });
+    let replacement_direct_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("replacement direct texture and nearest sampler for counted replay"),
+        layout: &material_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureViewArray(&material_view_refs),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::SamplerArray(&sampler_refs),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(&replacement_direct_mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(&ordinal_winner_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::TextureView(&shadow_array_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(&field_texture_view),
             },
         ],
     });
@@ -1361,6 +1784,34 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             },
         ],
     });
+    let suffix_transition_diagnostics = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("isolated diagnostics for compatible prefix layout transition"),
+        size: DIAGNOSTIC_BUFFER_BYTES,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let suffix_transition_mesh_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("isolated mesh resources for compatible prefix layout transition"),
+        layout: &mesh_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &record_buffer,
+                    offset: 0,
+                    size: NonZeroU64::new(RECORD_BYTES),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &suffix_transition_diagnostics,
+                    offset: 0,
+                    size: NonZeroU64::new(DIAGNOSTIC_BYTES),
+                }),
+            },
+        ],
+    });
 
     let shader = mesh_command_index_shader(device);
 
@@ -1431,6 +1882,9 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     }
 
     let task_pipeline = mesh_command_index_pipeline(device, &layout, &shader, true, true);
+    let msaa_pipeline = mesh_command_index_msaa_pipeline(device, &layout, &shader);
+    let wide_ordinal_pipeline =
+        mesh_command_index_pipeline(device, &wide_ordinal_layout, &shader, true, true);
     let task_plain_pipeline = mesh_command_index_pipeline(device, &layout, &shader, true, false);
     let mesh_only_pipeline = mesh_command_index_pipeline(device, &layout, &shader, false, true);
     let ordinary_pipeline = mesh_command_index_pipeline(device, &layout, &shader, false, false);
@@ -1446,6 +1900,41 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     });
     let ordinary_shrink_pipeline =
         mesh_command_index_pipeline(device, &ordinary_shrink_layout, &shader, false, false);
+
+    let unsupported_ordinal_group =
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unsupported storage texture in ordinal resource layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            }],
+        });
+    let unsupported_ordinal_layout =
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ordinal pipeline layout with unsupported storage texture"),
+            bind_group_layouts: &[
+                Some(&frame_layout),
+                Some(&material_layout),
+                Some(&mesh_layout),
+                Some(&unsupported_ordinal_group),
+            ],
+            immediate_size: 0,
+        });
+    let unsupported_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let _unsupported_pipeline =
+        mesh_command_index_pipeline(device, &unsupported_ordinal_layout, &shader, true, true);
+    let unsupported_error = pollster::block_on(unsupported_scope.pop())
+        .expect("storage textures are refused for counted mesh resource replay");
+    assert!(
+        format!("{unsupported_error:?}").contains("mesh command ordinal"),
+        "unexpected counted mesh layout refusal: {unsupported_error:?}"
+    );
 
     let indirect_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("GPU-generated mesh argument blocks"),
@@ -1551,6 +2040,29 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         .collect::<Vec<_>>();
     let layout_shrink_target = mesh_command_index_target(device);
     let layout_shrink_readback = ReadbackBuffers::new(device, &layout_shrink_target);
+    let suffix_transition_target = mesh_command_index_target(device);
+    let suffix_transition_readback = ReadbackBuffers::new(device, &suffix_transition_target);
+    let resolve_target = mesh_command_index_target(device);
+    let resolve_readback = ReadbackBuffers::new(device, &resolve_target);
+    let mismatched_winner_target = mesh_command_index_target(device);
+    let mismatched_winner_readback = ReadbackBuffers::new(device, &mismatched_winner_target);
+    let sampler_replacement_target = mesh_command_index_target(device);
+    let sampler_replacement_readback = ReadbackBuffers::new(device, &sampler_replacement_target);
+    let msaa_target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("four-sample ordinal color attachment with resolve"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
     let attachment_readbacks = attachment_targets
         .iter()
         .map(|attachments| {
@@ -1564,6 +2076,23 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("mesh command ordinal command buffer"),
     });
+    for (view, depth) in shadow_layer_views.iter().zip([0.75, 0.5]) {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("initialize direct depth array layer"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(depth),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("generate mesh args/counts on GPU"),
@@ -1573,6 +2102,114 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         pass.set_bind_group(0, &args_group, &[]);
         pass.dispatch_workgroups(1, 1, 1);
     }
+
+    {
+        let view = suffix_transition_target.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("compatible prefix handle replay after ordinal slot shift"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&wide_ordinal_pipeline);
+        pass.set_bind_group(0, &frame_group, &[]);
+        pass.set_bind_group(1, &material_group, &[]);
+        pass.set_bind_group(2, &suffix_transition_mesh_group, &[0, 0]);
+        pass.set_bind_group(3, &suffix_group, &[]);
+        pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 16, &count_buffer, 8, 4);
+        pass.set_pipeline(&task_pipeline);
+        pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 64, &count_buffer, 4, 4);
+    }
+    suffix_transition_readback.copy_from(device, &mut encoder, &suffix_transition_target);
+
+    {
+        let view = msaa_target.create_view(&Default::default());
+        let resolve_view = resolve_target.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("counted mesh ICB with active MSAA resolve attachment"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: Some(&resolve_view),
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&msaa_pipeline);
+        pass.set_bind_group(0, &frame_group, &[]);
+        pass.set_bind_group(1, &material_group, &[]);
+        pass.set_bind_group(2, &suffix_transition_mesh_group, &[0, 0]);
+        pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 64, &count_buffer, 4, 4);
+    }
+    resolve_readback.copy_from(device, &mut encoder, &resolve_target);
+
+    {
+        let view = mismatched_winner_target.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("same canonical winner rejects mismatched physical work and triangle"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&task_pipeline);
+        pass.set_bind_group(0, &frame_group, &[]);
+        pass.set_bind_group(1, &mismatched_winner_group, &[]);
+        pass.set_bind_group(2, &suffix_transition_mesh_group, &[0, 0]);
+        pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 64, &count_buffer, 4, 4);
+    }
+    mismatched_winner_readback.copy_from(device, &mut encoder, &mismatched_winner_target);
+
+    {
+        let view = sampler_replacement_target.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("counted replay after direct mask texture and sampler replacement"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&task_pipeline);
+        pass.set_bind_group(0, &frame_group, &[]);
+        pass.set_bind_group(1, &replacement_direct_group, &[]);
+        pass.set_bind_group(2, &suffix_transition_mesh_group, &[0, 0]);
+        pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 64, &count_buffer, 4, 4);
+    }
+    sampler_replacement_readback.copy_from(device, &mut encoder, &sampler_replacement_target);
 
     let groups = [&frame_group, &material_group, &mesh_group];
     let replacement_groups = [&frame_group, &material_group, &replacement_mesh_group];
@@ -1985,6 +2622,32 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(material_textures);
     drop(material_views);
     drop(sampler);
+    drop(direct_mask_sampler);
+    drop(direct_mask_view);
+    drop(direct_mask);
+    drop(replacement_direct_group);
+    drop(replacement_direct_mask_view);
+    drop(replacement_direct_mask);
+    drop(ordinal_winner_view);
+    drop(ordinal_winner);
+    drop(mismatched_winner_group);
+    drop(mismatched_winner_view);
+    drop(mismatched_winner);
+    drop(shadow_layer_views);
+    drop(shadow_array_view);
+    drop(shadow_array);
+    drop(field_texture_view);
+    drop(field_texture);
+    drop(suffix_buffer);
+    drop(suffix_group);
+    drop(suffix_transition_mesh_group);
+    drop(suffix_transition_diagnostics);
+    drop(suffix_layout);
+    drop(wide_ordinal_pipeline);
+    drop(wide_ordinal_layout);
+    drop(resolve_target);
+    drop(mismatched_winner_target);
+    drop(sampler_replacement_target);
     drop(record_buffer);
     drop(replacement_record_buffer);
     drop(diagnostic_buffer);
@@ -1994,6 +2657,8 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(args_group);
     drop(args_pipeline);
     drop(task_pipeline);
+    drop(msaa_pipeline);
+    drop(msaa_target);
     drop(task_plain_pipeline);
     drop(immediate_pipeline);
     drop(immediate_layout);
@@ -2012,6 +2677,8 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(ordinary_pipeline);
     drop(ordinary_shrink_pipeline);
     drop(ordinary_shrink_layout);
+    drop(unsupported_ordinal_group);
+    drop(unsupported_ordinal_layout);
     drop(shader);
     drop(layout);
     drop(frame_layout);
@@ -2042,6 +2709,18 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     let layout_shrink_image = layout_shrink_readback
         .retrieve(&ctx, wgpu::TextureAspect::All)
         .await;
+    let suffix_transition_image = suffix_transition_readback
+        .retrieve(&ctx, wgpu::TextureAspect::All)
+        .await;
+    let resolve_image = resolve_readback
+        .retrieve(&ctx, wgpu::TextureAspect::All)
+        .await;
+    let mismatched_winner_image = mismatched_winner_readback
+        .retrieve(&ctx, wgpu::TextureAspect::All)
+        .await;
+    let sampler_replacement_image = sampler_replacement_readback
+        .retrieve(&ctx, wgpu::TextureAspect::All)
+        .await;
     let mut attachment_images = Vec::with_capacity(attachment_readbacks.len());
     for readbacks in &attachment_readbacks {
         attachment_images.push([
@@ -2062,7 +2741,8 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     };
     diagnostic_readback.unmap();
 
-    let expected_red = [255, 0, 0, 255];
+    let expected_red = [64, 0, 0, 255];
+    let expected_red_unmasked = [255, 0, 0, 255];
     let expected_green = [0, 255, 0, 255];
     let expected_blue = [0, 0, 255, 255];
     let expected_clear = [0, 0, 0, 0];
@@ -2175,6 +2855,26 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         expected_red,
         "wide dynamic binding selects logical/material ID 3 at x=51"
     );
+    assert_eq!(
+        mesh_command_index_pixel(suffix_transition_image.all(), 51, 32),
+        expected_red,
+        "prefix handle slots are remapped after a compatible suffix changes the layout"
+    );
+    assert_eq!(
+        mesh_command_index_pixel(resolve_image.all(), 51, 32),
+        expected_red,
+        "counted mesh ICB resources remain active through multisample resolve"
+    );
+    assert_eq!(
+        mesh_command_index_pixel(mismatched_winner_image.all(), 51, 32),
+        expected_clear,
+        "same canonical identity with mismatched physical work and triangle is rejected"
+    );
+    assert_eq!(
+        mesh_command_index_pixel(sampler_replacement_image.all(), 51, 32),
+        expected_red_unmasked,
+        "replacement texture and nearest sampler contribute 1.0 instead of the original linear 0.25"
+    );
     for (x, y) in [(38, 32), (20, 32), (26, 32), (51, 16)] {
         assert_eq!(
             mesh_command_index_pixel(layout_shrink_image.all(), x, y),
@@ -2202,7 +2902,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         } else {
             assert_eq!(
                 mesh_command_index_pixel(attachments[0].all(), 51, 32),
-                expected_red
+                expected_red_unmasked
             );
             assert_eq!(id_at(51, 32), 3);
         }

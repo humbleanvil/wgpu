@@ -909,3 +909,75 @@ pub fn supported_capabilities() -> crate::valid::Capabilities {
 fn test_error_size() {
     assert_eq!(size_of::<Error>(), 40);
 }
+
+#[test]
+fn direct_sampled_resources_can_use_argument_buffer_slots() {
+    let source = r#"
+        @group(0) @binding(0) var image: texture_2d<f32>;
+        @group(0) @binding(1) var image_sampler: sampler;
+
+        @fragment
+        fn fragment_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+            return textureSample(image, image_sampler, position.xy);
+        }
+    "#;
+    let module = crate::front::wgsl::parse_str(source).unwrap();
+    let info = crate::valid::Validator::new(
+        crate::valid::ValidationFlags::all(),
+        crate::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+
+    let mut options = Options {
+        lang_version: (3, 0),
+        fake_missing_bindings: false,
+        ..Default::default()
+    };
+    let mut resources = EntryPointResources::default();
+    resources.resources.insert(
+        crate::ResourceBinding {
+            group: 0,
+            binding: 0,
+        },
+        BindTarget {
+            buffer: Some(0),
+            ..Default::default()
+        },
+    );
+    resources.resources.insert(
+        crate::ResourceBinding {
+            group: 0,
+            binding: 1,
+        },
+        BindTarget {
+            buffer: Some(1),
+            ..Default::default()
+        },
+    );
+    options
+        .per_entry_point_map
+        .insert("fragment_main".to_string(), resources);
+
+    let (msl, _) = write_string(
+        &module,
+        &info,
+        &options,
+        &PipelineOptions {
+            entry_point: Some((crate::ShaderStage::Fragment, "fragment_main".to_string())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        msl.contains("struct NagaArgumentBufferWrapper"),
+        "generated MSL: {msl}"
+    );
+    assert!(msl.contains(
+        "constant NagaArgumentBufferWrapper<metal::texture2d<float, metal::access::sample>>*"
+    ));
+    assert!(msl.contains("constant NagaArgumentBufferWrapper<metal::sampler>*"));
+    assert!(msl.contains("const auto image = resource_argument_buffer"));
+    assert!(msl.contains("const auto image_sampler = resource_argument_buffer"));
+}

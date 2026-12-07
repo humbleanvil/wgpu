@@ -123,6 +123,21 @@ fn bindless_id_table_mut(
     unsafe { core::slice::from_raw_parts_mut(ptr, count as usize) }
 }
 
+fn mesh_command_index_argument_buffer(
+    device: &ProtocolObject<dyn MTLDevice>,
+    resource_id: MTLResourceID,
+) -> DeviceResult<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    let buffer = device
+        .newBufferWithLength_options(
+            size_of::<MTLResourceID>(),
+            MTLResourceOptions::StorageModeShared,
+        )
+        .ok_or(crate::DeviceError::OutOfMemory)?;
+    let destination = buffer.contents().cast::<MTLResourceID>().as_ptr();
+    unsafe { destination.write(resource_id) };
+    Ok(buffer)
+}
+
 const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexFormat {
     match format {
         wgt::VertexFormat::Uint8 => nt::VertexFormat::Uint8,
@@ -202,6 +217,15 @@ pub(super) fn compile_msl_library(
 }
 
 impl super::Device {
+    fn mesh_command_index_enabled(&self) -> bool {
+        self.features.contains(
+            wgt::Features::EXPERIMENTAL_MESH_SHADER | wgt::Features::MULTI_DRAW_INDIRECT_COUNT,
+        ) && self
+            .icb
+            .as_ref()
+            .is_some_and(|icb| icb.lowers_mesh_command_index())
+    }
+
     fn load_shader(
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
@@ -209,6 +233,7 @@ impl super::Device {
         layout: &super::PipelineLayout,
         primitive_class: MTLPrimitiveTopologyClass,
         naga_stage: naga::ShaderStage,
+        mesh_command_index: bool,
     ) -> Result<CompiledShader, crate::PipelineError> {
         match stage.module.source {
             ShaderModuleSource::Naga(ref naga_shader) => {
@@ -223,8 +248,20 @@ impl super::Device {
                     crate::PipelineError::PipelineConstants(stage_bit, format!("MSL: {e:?}"))
                 })?;
 
-                let ep_resources = &layout.per_stage_map[naga_stage];
-
+                let ep_resources = if mesh_command_index {
+                    &layout
+                        .mesh_command_index_per_stage_map
+                        .as_ref()
+                        .ok_or_else(|| {
+                            crate::PipelineError::Linkage(
+                                map_naga_stage(naga_stage),
+                                "Metal mesh command ordinal buffer slots are unavailable"
+                                    .to_string(),
+                            )
+                        })?[naga_stage]
+                } else {
+                    &layout.per_stage_map[naga_stage]
+                };
                 let bounds_check_policy = if stage.module.runtime_checks.bounds_checks {
                     naga::proc::BoundsCheckPolicy::Restrict
                 } else {
@@ -962,7 +999,9 @@ impl crate::Device for super::Device {
             if let Some(label) = desc.label {
                 descriptor.setLabel(Some(&NSString::from_str(label)));
             }
-            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY) {
+            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY)
+                || self.mesh_command_index_enabled()
+            {
                 descriptor.setSupportArgumentBuffers(true);
             }
             let raw = self
@@ -1195,6 +1234,7 @@ impl crate::Device for super::Device {
                 buffer_index,
             })
         });
+        let mut command_index_buffer_counts = stage_data.map_ref(|info| info.counters.buffers);
 
         let per_stage_map = stage_data.map(|info| naga::back::msl::EntryPointResources {
             immediates_buffer: info
@@ -1209,6 +1249,58 @@ impl crate::Device for super::Device {
             resources: info.resources,
         });
 
+        let mesh_command_index_per_stage_map = if self.mesh_command_index_enabled() {
+            let mut mesh_command_index_per_stage_map = per_stage_map.clone();
+            let mut mesh_command_index_layout_supported = true;
+            for (group_index, bind_group_layout) in desc.bind_group_layouts.iter().enumerate() {
+                let Some(bind_group_layout) = bind_group_layout else {
+                    continue;
+                };
+                for entry in bind_group_layout.entries.iter() {
+                    if entry.count.is_some()
+                        || !matches!(
+                            entry.ty,
+                            wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler(_)
+                        )
+                    {
+                        continue;
+                    }
+                    let resource_binding = naga::ResourceBinding {
+                        group: group_index as u32,
+                        binding: entry.binding,
+                    };
+                    for stage in [
+                        naga::ShaderStage::Task,
+                        naga::ShaderStage::Mesh,
+                        naga::ShaderStage::Fragment,
+                    ] {
+                        if !entry.visibility.contains(map_naga_stage(stage)) {
+                            continue;
+                        }
+                        let slot = &mut command_index_buffer_counts[stage];
+                        if *slot >= MAX_BUFFERS {
+                            mesh_command_index_layout_supported = false;
+                            continue;
+                        }
+                        let Some(target) = mesh_command_index_per_stage_map[stage]
+                            .resources
+                            .get_mut(&resource_binding)
+                        else {
+                            mesh_command_index_layout_supported = false;
+                            continue;
+                        };
+                        target.buffer = Some(*slot as _);
+                        target.texture = None;
+                        target.sampler = None;
+                        *slot += 1;
+                    }
+                }
+            }
+            mesh_command_index_layout_supported.then_some(mesh_command_index_per_stage_map)
+        } else {
+            None
+        };
+
         self.counters.pipeline_layouts.add(1);
 
         Ok(super::PipelineLayout {
@@ -1217,6 +1309,7 @@ impl crate::Device for super::Device {
             immediates_infos,
             total_immediates: desc.immediate_size,
             per_stage_map,
+            mesh_command_index_per_stage_map,
             binding_array_length_map,
         })
     }
@@ -1237,6 +1330,7 @@ impl crate::Device for super::Device {
     ) -> DeviceResult<super::BindGroup> {
         autoreleasepool(|_| {
             let mut bg = super::BindGroup::default();
+            let mesh_command_index_resources = self.mesh_command_index_enabled();
             for (&stage, counter) in super::NAGA_STAGES.iter().zip(bg.counters.iter_mut()) {
                 let stage_bit = map_naga_stage(stage);
                 let mut dynamic_offsets_count = 0u32;
@@ -1432,6 +1526,26 @@ impl crate::Device for super::Device {
                             wgt::BindingType::Sampler { .. } => {
                                 let start = entry.resource_index as usize;
                                 let end = start + 1;
+                                let sampler = &desc.samplers[start];
+                                if mesh_command_index_resources
+                                    && layout.visibility.intersects(
+                                        wgt::ShaderStages::TASK
+                                            | wgt::ShaderStages::MESH
+                                            | wgt::ShaderStages::FRAGMENT,
+                                    )
+                                    && !bg
+                                        .mesh_command_index_argument_buffers
+                                        .contains_key(&layout.binding)
+                                {
+                                    let buffer = mesh_command_index_argument_buffer(
+                                        &self.shared.device,
+                                        sampler.raw.gpuResourceID(),
+                                    )?;
+                                    bg.mesh_command_index_argument_buffers
+                                        .insert(layout.binding, buffer);
+                                    bg.mesh_command_index_samplers
+                                        .insert(layout.binding, sampler.raw.clone());
+                                }
                                 bg.samplers.extend(
                                     desc.samplers[start..end].iter().map(|samp| samp.as_raw()),
                                 );
@@ -1441,6 +1555,27 @@ impl crate::Device for super::Device {
                             | wgt::BindingType::StorageTexture { .. } => {
                                 let start = entry.resource_index as usize;
                                 let end = start + 1;
+                                let texture = &desc.textures[start].view;
+                                if mesh_command_index_resources
+                                    && matches!(layout.ty, wgt::BindingType::Texture { .. })
+                                    && layout.visibility.intersects(
+                                        wgt::ShaderStages::TASK
+                                            | wgt::ShaderStages::MESH
+                                            | wgt::ShaderStages::FRAGMENT,
+                                    )
+                                    && !bg
+                                        .mesh_command_index_argument_buffers
+                                        .contains_key(&layout.binding)
+                                {
+                                    let buffer = mesh_command_index_argument_buffer(
+                                        &self.shared.device,
+                                        texture.raw.gpuResourceID(),
+                                    )?;
+                                    bg.mesh_command_index_argument_buffers
+                                        .insert(layout.binding, buffer);
+                                    bg.mesh_command_index_textures
+                                        .insert(layout.binding, texture.raw.clone());
+                                }
                                 bg.textures.extend(
                                     desc.textures[start..end]
                                         .iter()
@@ -1695,6 +1830,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Vertex,
+                            false,
                         )?;
 
                         descriptor.setVertexFunction(Some(&vs.function));
@@ -1793,6 +1929,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Task,
+                            false,
                         )?;
                         unsafe { descriptor.setObjectFunction(Some(&ts.function)) };
                         if supports_mutability {
@@ -1826,6 +1963,7 @@ impl crate::Device for super::Device {
                             desc.layout,
                             primitive_class,
                             naga::ShaderStage::Mesh,
+                            false,
                         )?;
                         unsafe { descriptor.setMeshFunction(Some(&ms.function)) };
                         if supports_mutability {
@@ -1871,6 +2009,7 @@ impl crate::Device for super::Device {
                         desc.layout,
                         primitive_class,
                         naga::ShaderStage::Fragment,
+                        false,
                     )?;
 
                     unsafe { descriptor.setFragmentFunction(Some(&fs.function)) };
@@ -2000,6 +2139,7 @@ impl crate::Device for super::Device {
                 && (!self
                     .features
                     .contains(wgt::Features::MULTI_DRAW_INDIRECT_COUNT)
+                    || desc.layout.mesh_command_index_per_stage_map.is_none()
                     || !self.icb.as_ref().is_some_and(|icb| {
                         icb.lowers_mesh_command_index()
                             && desc.multiview_mask.is_none()
@@ -2057,18 +2197,100 @@ impl crate::Device for super::Device {
                     format!("new_render_pipeline_state: {e:?}"),
                 )
             })?;
+            let mut mesh_command_index_libraries = Vec::new();
             let icb_raw = if request_icb_support {
+                if uses_mesh_command_index {
+                    let crate::VertexProcessor::Mesh {
+                        task_stage,
+                        mesh_stage,
+                    } = &desc.vertex_processor
+                    else {
+                        unreachable!("mesh command index is only emitted by mesh pipelines")
+                    };
+                    let MetalGenericRenderPipelineDescriptor::Mesh(icb_descriptor) = &descriptor
+                    else {
+                        unreachable!("mesh command index requires a mesh pipeline descriptor")
+                    };
+                    if let Some(task_stage) = task_stage {
+                        let task = self.load_shader(
+                            task_stage,
+                            &[],
+                            desc.layout,
+                            primitive_class,
+                            naga::ShaderStage::Task,
+                            true,
+                        )?;
+                        unsafe { icb_descriptor.setObjectFunction(Some(&task.function)) };
+                        if supports_mutability {
+                            Self::set_buffers_mutability(
+                                &icb_descriptor.meshBuffers(),
+                                task.immutable_buffer_mask,
+                            );
+                        }
+                        mesh_command_index_libraries.push(task.library);
+                    }
+                    let mesh = self.load_shader(
+                        mesh_stage,
+                        &[],
+                        desc.layout,
+                        primitive_class,
+                        naga::ShaderStage::Mesh,
+                        true,
+                    )?;
+                    unsafe { icb_descriptor.setMeshFunction(Some(&mesh.function)) };
+                    if supports_mutability {
+                        Self::set_buffers_mutability(
+                            &icb_descriptor.meshBuffers(),
+                            mesh.immutable_buffer_mask,
+                        );
+                    }
+                    mesh_command_index_libraries.push(mesh.library);
+                    if let Some(fragment_stage) = desc.fragment_stage.as_ref() {
+                        let fragment = self.load_shader(
+                            fragment_stage,
+                            &[],
+                            desc.layout,
+                            primitive_class,
+                            naga::ShaderStage::Fragment,
+                            true,
+                        )?;
+                        unsafe { icb_descriptor.setFragmentFunction(Some(&fragment.function)) };
+                        if supports_mutability {
+                            Self::set_buffers_mutability(
+                                &icb_descriptor.fragmentBuffers(),
+                                fragment.immutable_buffer_mask,
+                            );
+                        }
+                        mesh_command_index_libraries.push(fragment.library);
+                    }
+                }
                 descriptor.setSupportIndirectCommandBuffers(true);
-                create(&descriptor)
-                    .inspect_err(|error| {
+                if uses_mesh_command_index {
+                    Some(create(&descriptor).map_err(|error| {
                         log::debug!(
-                            "Metal rejected the ICB-capable variant of render pipeline {:?}, \
-                             so its multi-draws will use the per-draw loop. Fragment shaders \
-                             that access textures cause this. Metal error: {error:?}",
+                            "Metal rejected the mesh command ordinal ICB pipeline {:?}: {error:?}",
                             desc.label,
                         );
-                    })
-                    .ok()
+                        crate::PipelineError::Linkage(
+                            wgt::ShaderStages::TASK
+                                | wgt::ShaderStages::MESH
+                                | wgt::ShaderStages::FRAGMENT,
+                            format!(
+                                "Metal rejected the mesh command ordinal ICB pipeline: {error:?}"
+                            ),
+                        )
+                    })?)
+                } else {
+                    create(&descriptor)
+                        .inspect_err(|error| {
+                            log::debug!(
+                                "Metal rejected the ICB-capable variant of render pipeline {:?}, \
+                                 so its multi-draws will use the per-draw loop. Metal error: {error:?}",
+                                desc.label,
+                            );
+                        })
+                        .ok()
+                }
             } else {
                 None
             };
@@ -2078,11 +2300,16 @@ impl crate::Device for super::Device {
             Ok(super::RenderPipeline {
                 raw,
                 icb_raw,
+                _mesh_command_index_libraries: mesh_command_index_libraries,
                 vs_info,
                 fs_info,
                 ts_info,
                 ms_info,
                 command_local_group_layouts: Arc::clone(&desc.layout.command_local_group_layouts),
+                mesh_command_index_per_stage_map: desc
+                    .layout
+                    .mesh_command_index_per_stage_map
+                    .clone(),
                 raw_primitive_type,
                 raw_triangle_fill_mode,
                 raw_front_winding: conv::map_winding(desc.primitive.front_face),
@@ -2142,6 +2369,7 @@ impl crate::Device for super::Device {
                     desc.layout,
                     MTLPrimitiveTopologyClass::Unspecified,
                     naga::ShaderStage::Compute,
+                    false,
                 )?
             };
 

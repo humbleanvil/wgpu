@@ -1047,6 +1047,22 @@ impl<T> ops::Index<naga::ShaderStage> for MultiStageData<T> {
     }
 }
 
+impl<T> ops::IndexMut<naga::ShaderStage> for MultiStageData<T> {
+    fn index_mut(&mut self, stage: naga::ShaderStage) -> &mut T {
+        match stage {
+            naga::ShaderStage::Vertex => &mut self.vs,
+            naga::ShaderStage::Fragment => &mut self.fs,
+            naga::ShaderStage::Compute => &mut self.cs,
+            naga::ShaderStage::Task => &mut self.ts,
+            naga::ShaderStage::Mesh => &mut self.ms,
+            naga::ShaderStage::RayGeneration
+            | naga::ShaderStage::AnyHit
+            | naga::ShaderStage::ClosestHit
+            | naga::ShaderStage::Miss => unimplemented!(),
+        }
+    }
+}
+
 impl<T> MultiStageData<T> {
     fn map_ref<Y>(&self, fun: impl Fn(&T) -> Y) -> MultiStageData<Y> {
         MultiStageData {
@@ -1111,6 +1127,7 @@ pub struct PipelineLayout {
     immediates_infos: MultiStageData<Option<ImmediateDataInfo>>,
     total_immediates: u32,
     per_stage_map: MultiStageResources,
+    mesh_command_index_per_stage_map: Option<MultiStageResources>,
     binding_array_length_map: FastHashMap<naga::ResourceBinding, u32>,
 }
 
@@ -1173,6 +1190,9 @@ pub struct BindGroup {
     textures: Vec<NonNull<ProtocolObject<dyn MTLTexture>>>,
 
     argument_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    mesh_command_index_argument_buffers: HashMap<u32, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    mesh_command_index_textures: HashMap<u32, Retained<ProtocolObject<dyn MTLTexture>>>,
+    mesh_command_index_samplers: HashMap<u32, Retained<ProtocolObject<dyn MTLSamplerState>>>,
     resources_to_use: HashMap<NonNull<ProtocolObject<dyn MTLResource>>, UseResourceInfo>,
 }
 
@@ -1292,11 +1312,13 @@ pub struct RenderPipeline {
     /// to ICBs; `None` when the device doesn't lower multi-draws or Metal
     /// rejects the variant.
     icb_raw: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    _mesh_command_index_libraries: Vec<Retained<ProtocolObject<dyn MTLLibrary>>>,
     vs_info: Option<PipelineStageInfo>,
     fs_info: Option<PipelineStageInfo>,
     ts_info: Option<PipelineStageInfo>,
     ms_info: Option<PipelineStageInfo>,
     command_local_group_layouts: Arc<[Option<Arc<[wgt::BindGroupLayoutEntry]>>]>,
+    mesh_command_index_per_stage_map: Option<MultiStageResources>,
     raw_primitive_type: MTLPrimitiveType,
     raw_triangle_fill_mode: MTLTriangleFillMode,
     raw_front_winding: MTLWinding,
@@ -1428,6 +1450,8 @@ struct CommandState {
     /// Currently bound Task, Mesh and Fragment buffer slots for the
     /// non-inheriting ordinal mesh ICB path.
     command_local_buffers: Vec<CommandLocalBuffer>,
+    command_local_resources: Vec<CommandLocalResource>,
+    command_local_samplers: Vec<CommandLocalSampler>,
     command_local_unsupported_groups: Vec<u32>,
     command_local_group_layouts: Vec<Option<Arc<[wgt::BindGroupLayoutEntry]>>>,
 }
@@ -1439,11 +1463,25 @@ pub(super) struct CommandLocalBuffer {
     pub group: u32,
     pub binding: u32,
     pub stage: u32,
-    pub slot: u32,
+    pub slot: Option<u32>,
     pub address: u64,
-    pub size: Option<wgt::BufferSize>,
     pub uses: MTLResourceUsage,
+    pub resource_argument_buffer: bool,
     pub raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CommandLocalResource {
+    pub group: u32,
+    pub stage: u32,
+    pub uses: MTLResourceUsage,
+    pub raw: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CommandLocalSampler {
+    pub group: u32,
+    pub raw: Retained<ProtocolObject<dyn MTLSamplerState>>,
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must

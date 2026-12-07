@@ -20,7 +20,7 @@ use super::{
     icb::IcbDrawKind,
     TimestampQuerySupport,
 };
-use crate::CommandEncoder as _;
+use crate::{auxil::map_naga_stage, CommandEncoder as _};
 use alloc::{borrow::ToOwned as _, sync::Arc, vec::Vec};
 use core::{ops::Range, ptr::NonNull};
 use smallvec::SmallVec;
@@ -46,6 +46,8 @@ impl Default for super::CommandState {
             immediates: Vec::new(),
             pending_timer_queries: Vec::new(),
             command_local_buffers: Vec::new(),
+            command_local_resources: Vec::new(),
+            command_local_samplers: Vec::new(),
             command_local_unsupported_groups: Vec::new(),
             command_local_group_layouts: Vec::new(),
         }
@@ -445,6 +447,8 @@ impl super::CommandState {
         self.stage_infos.ts.clear();
         self.stage_infos.ms.clear();
         self.command_local_buffers.clear();
+        self.command_local_resources.clear();
+        self.command_local_samplers.clear();
         self.command_local_unsupported_groups.clear();
         self.command_local_group_layouts.clear();
         self.immediates.clear();
@@ -495,6 +499,10 @@ impl super::CommandState {
     ) {
         self.command_local_buffers
             .retain(|binding| binding.group != group_index);
+        self.command_local_resources
+            .retain(|resource| resource.group != group_index);
+        self.command_local_samplers
+            .retain(|sampler| sampler.group != group_index);
         self.command_local_unsupported_groups
             .retain(|group| *group != group_index);
         let mut supported = true;
@@ -533,8 +541,11 @@ impl super::CommandState {
                 },
             ),
         ] {
-            supported &= counters.textures == 0 && counters.samplers == 0;
-            let resources = &layout.per_stage_map[stage].resources;
+            let resources = layout
+                .mesh_command_index_per_stage_map
+                .as_ref()
+                .map(|stage_map| &stage_map[stage].resources)
+                .unwrap_or(&layout.per_stage_map[stage].resources);
             for index in 0..counters.buffers {
                 let resource = &group.buffers[(index_base.buffers + index) as usize];
                 let binding_location = match resource {
@@ -560,12 +571,11 @@ impl super::CommandState {
                     supported = false;
                     continue;
                 };
-                let (ptr, offset, size) = match resource {
+                let (ptr, offset) = match resource {
                     super::BufferLikeResource::Buffer {
                         ptr,
                         offset,
                         dynamic_index,
-                        binding_size,
                         ..
                     } => {
                         let mut effective_offset = *offset;
@@ -577,9 +587,9 @@ impl super::CommandState {
                             };
                             effective_offset += u64::from(*dynamic_offset);
                         }
-                        (*ptr, effective_offset, *binding_size)
+                        (*ptr, effective_offset)
                     }
-                    super::BufferLikeResource::StorageBindingArray { ptr, .. } => (*ptr, 0, None),
+                    super::BufferLikeResource::StorageBindingArray { ptr, .. } => (*ptr, 0),
                     super::BufferLikeResource::AccelerationStructure(_) => unreachable!(),
                 };
                 let buffer = unsafe { ptr.as_ref() };
@@ -605,22 +615,96 @@ impl super::CommandState {
                             conv::map_resource_usage(&entry.ty)
                         }
                     });
-                let base_address = buffer.gpuAddress();
-                let address = base_address.wrapping_add(offset);
-                log::debug!(
-                    target: "wgpu_hal::metal",
-                    "command-local buffer snapshot group={group_index} binding={binding_location} stage={stage_id} slot={slot} base={base_address:#x} offset={offset} address={address:#x} size={size:?} uses={uses:?}"
-                );
+                let address = buffer.gpuAddress().wrapping_add(offset);
                 self.command_local_buffers.push(super::CommandLocalBuffer {
                     group: group_index,
                     binding: binding_location,
                     stage: stage_id,
-                    slot: u32::from(slot),
+                    slot: Some(u32::from(slot)),
                     address,
-                    size,
                     uses,
+                    resource_argument_buffer: false,
                     raw: buffer.retain(),
                 });
+            }
+
+            let group_layout = layout.command_local_group_layouts[group_index as usize]
+                .as_ref()
+                .expect("bound command-local group has a layout");
+            for entry in group_layout.iter().filter(|entry| {
+                entry.count.is_none()
+                    && entry.visibility.contains(map_naga_stage(stage))
+                    && matches!(
+                        entry.ty,
+                        wgt::BindingType::Texture { .. }
+                            | wgt::BindingType::StorageTexture { .. }
+                            | wgt::BindingType::Sampler(_)
+                            | wgt::BindingType::ExternalTexture
+                    )
+            }) {
+                let resource_binding = naga::ResourceBinding {
+                    group: group_index,
+                    binding: entry.binding,
+                };
+                let Some(argument_buffer) = group
+                    .mesh_command_index_argument_buffers
+                    .get(&entry.binding)
+                else {
+                    supported = false;
+                    continue;
+                };
+                let base_address = argument_buffer.gpuAddress();
+                self.command_local_buffers.push(super::CommandLocalBuffer {
+                    group: group_index,
+                    binding: entry.binding,
+                    stage: stage_id,
+                    slot: layout
+                        .mesh_command_index_per_stage_map
+                        .as_ref()
+                        .and_then(|stage_map| {
+                            stage_map[stage]
+                                .resources
+                                .get(&resource_binding)
+                                .and_then(|target| target.buffer)
+                        })
+                        .map(u32::from),
+                    address: base_address,
+                    uses: MTLResourceUsage::Read,
+                    resource_argument_buffer: true,
+                    raw: argument_buffer.clone(),
+                });
+                match entry.ty {
+                    wgt::BindingType::Texture { .. } => {
+                        let Some(texture) = group.mesh_command_index_textures.get(&entry.binding)
+                        else {
+                            supported = false;
+                            continue;
+                        };
+                        self.command_local_resources
+                            .push(super::CommandLocalResource {
+                                group: group_index,
+                                stage: stage_id,
+                                uses: MTLResourceUsage::Read,
+                                raw: texture.clone(),
+                            });
+                    }
+                    wgt::BindingType::Sampler(_) => {
+                        let Some(sampler) = group.mesh_command_index_samplers.get(&entry.binding)
+                        else {
+                            supported = false;
+                            continue;
+                        };
+                        self.command_local_samplers
+                            .push(super::CommandLocalSampler {
+                                group: group_index,
+                                raw: sampler.clone(),
+                            });
+                    }
+                    wgt::BindingType::StorageTexture { .. } | wgt::BindingType::ExternalTexture => {
+                        supported = false;
+                    }
+                    _ => unreachable!("only sampled textures and samplers use handle buffers"),
+                }
             }
         }
         if !supported {
@@ -631,6 +715,7 @@ impl super::CommandState {
     fn set_command_local_pipeline_layout(
         &mut self,
         layouts: &[Option<Arc<[wgt::BindGroupLayoutEntry]>>],
+        mesh_command_index_per_stage_map: Option<&super::MultiStageResources>,
     ) {
         let compatible_prefix = self
             .command_local_group_layouts
@@ -642,6 +727,38 @@ impl super::CommandState {
             .retain(|binding| binding.group < compatible_prefix);
         self.command_local_unsupported_groups
             .retain(|group| *group < compatible_prefix);
+        self.command_local_resources
+            .retain(|resource| resource.group < compatible_prefix);
+        self.command_local_samplers
+            .retain(|sampler| sampler.group < compatible_prefix);
+        for binding in self
+            .command_local_buffers
+            .iter_mut()
+            .filter(|binding| binding.resource_argument_buffer)
+        {
+            binding.slot = None;
+            if let Some(per_stage_map) = mesh_command_index_per_stage_map {
+                let stage = match binding.stage {
+                    0 => naga::ShaderStage::Task,
+                    1 => naga::ShaderStage::Mesh,
+                    2 => naga::ShaderStage::Fragment,
+                    _ => continue,
+                };
+                let resource_binding = naga::ResourceBinding {
+                    group: binding.group,
+                    binding: binding.binding,
+                };
+                let Some(slot) = per_stage_map[stage]
+                    .resources
+                    .get(&resource_binding)
+                    .and_then(|target| target.buffer)
+                else {
+                    self.command_local_unsupported_groups.push(binding.group);
+                    continue;
+                };
+                binding.slot = Some(u32::from(slot));
+            }
+        }
         self.command_local_group_layouts.clear();
         self.command_local_group_layouts.extend_from_slice(layouts);
     }
@@ -1499,8 +1616,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
-        self.state
-            .set_command_local_pipeline_layout(&pipeline.command_local_group_layouts);
+        self.state.set_command_local_pipeline_layout(
+            &pipeline.command_local_group_layouts,
+            pipeline.mesh_command_index_per_stage_map.as_ref(),
+        );
         self.state.raw_primitive_type = pipeline.raw_primitive_type;
         self.state.render_pipeline = Some(pipeline.raw.clone());
         self.state.render_pipeline_icb = pipeline.icb_raw.clone();
@@ -2074,21 +2193,6 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 );
 
                 let mut buffers = self.state.command_local_buffers.clone();
-                log::debug!(
-                    target: "wgpu_hal::metal",
-                    "mesh command-index resource replay: {:?}",
-                    buffers
-                        .iter()
-                        .map(|binding| (
-                            binding.group,
-                            binding.binding,
-                            binding.stage,
-                            binding.slot,
-                            binding.size,
-                            binding.uses,
-                        ))
-                        .collect::<Vec<_>>(),
-                );
                 for (stage, stage_id) in [
                     (naga::ShaderStage::Task, 0),
                     (naga::ShaderStage::Mesh, 1),
@@ -2115,17 +2219,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
                             byte_len,
                         );
                     }
-                    let size =
-                        wgt::BufferSize::new(byte_len as u64).expect("non-empty MSL size table");
+                    wgt::BufferSize::new(byte_len as u64).expect("non-empty MSL size table");
                     let address = size_buffer.gpuAddress();
                     buffers.push(super::CommandLocalBuffer {
                         group: u32::MAX,
                         binding: u32::MAX,
                         stage: stage_id,
-                        slot: u32::from(slot),
                         address,
-                        size: Some(size),
                         uses: MTLResourceUsage::Read,
+                        resource_argument_buffer: false,
+                        slot: Some(u32::from(slot)),
                         raw: size_buffer,
                     });
                 }
