@@ -21,7 +21,7 @@ use objc2_metal::{
     MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor,
     MTLIndirectCommandBufferExecutionRange, MTLIndirectCommandType, MTLLibrary, MTLPrimitiveType,
     MTLRenderCommandEncoder, MTLRenderPipelineState, MTLRenderStages, MTLResource,
-    MTLResourceOptions, MTLResourceUsage, MTLSize,
+    MTLResourceOptions, MTLResourceUsage, MTLSamplerState, MTLSize, MTLTexture,
 };
 
 /// Minimum `draw_count` for which lowering a fixed-count multi-draw to an
@@ -331,6 +331,8 @@ pub(super) struct IcbGenerationRequest {
     primitive_type_value: u32,
     command_local_table: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     command_local_buffers: Vec<super::CommandLocalBuffer>,
+    command_local_resources: Vec<super::CommandLocalResource>,
+    command_local_samplers: Vec<super::CommandLocalSampler>,
     command_local_binding_count: u32,
 }
 
@@ -490,6 +492,8 @@ pub(super) struct IcbExecutionResources {
     _pipeline_state: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     /// Clamped arguments, freed with the command buffer rather than pooled.
     _extra: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    _textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
 }
 
 impl Drop for IcbExecutionResources {
@@ -959,7 +963,7 @@ impl super::CommandEncoder {
                     *entry = CommandLocalGpuBinding {
                         address: binding.address,
                         stage: binding.stage,
-                        slot: binding.slot,
+                        slot: binding.slot?,
                     };
                     retained.push(binding.clone());
                 }
@@ -968,6 +972,7 @@ impl super::CommandEncoder {
                 (None, Vec::new(), 0)
             };
 
+        let is_mesh_command_index = matches!(&kind, IcbDrawKind::DrawMeshTasksIndexed { .. });
         let request = IcbGenerationRequest {
             kind,
             pipeline_state,
@@ -978,6 +983,16 @@ impl super::CommandEncoder {
             primitive_type_value,
             command_local_table,
             command_local_buffers,
+            command_local_resources: if is_mesh_command_index {
+                self.state.command_local_resources.clone()
+            } else {
+                Vec::new()
+            },
+            command_local_samplers: if is_mesh_command_index {
+                self.state.command_local_samplers.clone()
+            } else {
+                Vec::new()
+            },
             command_local_binding_count,
         };
         Some((request, icb_pipeline_state))
@@ -1038,6 +1053,19 @@ impl super::CommandEncoder {
                 encoder.useResource_usage_stages(
                     ProtocolObject::from_ref(&*binding.raw),
                     binding.uses,
+                    stage,
+                );
+            }
+            for resource in &request.command_local_resources {
+                let stage = match resource.stage {
+                    0 => MTLRenderStages::Object,
+                    1 => MTLRenderStages::Mesh,
+                    2 => MTLRenderStages::Fragment,
+                    _ => continue,
+                };
+                encoder.useResource_usage_stages(
+                    ProtocolObject::from_ref(&*resource.raw),
+                    resource.uses,
                     stage,
                 );
             }
@@ -1505,6 +1533,16 @@ impl super::CommandEncoder {
                         allocation: Some(request.allocation),
                         _pipeline_state: pipeline_state,
                         _extra: extra,
+                        _textures: request
+                            .command_local_resources
+                            .into_iter()
+                            .map(|resource| resource.raw)
+                            .collect(),
+                        _samplers: request
+                            .command_local_samplers
+                            .into_iter()
+                            .map(|sampler| sampler.raw)
+                            .collect(),
                     }
                 }
                 DeferredMultiDraw::ClampedArgs { dst_buffer, .. } => IcbExecutionResources {
@@ -1512,6 +1550,8 @@ impl super::CommandEncoder {
                     allocation: None,
                     _pipeline_state: None,
                     _extra: alloc::vec![dst_buffer],
+                    _textures: Vec::new(),
+                    _samplers: Vec::new(),
                 },
             }));
     }

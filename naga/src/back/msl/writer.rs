@@ -4949,7 +4949,7 @@ impl<W: Write> Writer<W> {
             }
         };
 
-        self.write_type_defs(module)?;
+        self.write_type_defs(module, options)?;
         self.write_global_constants(module, info)?;
         self.write_functions(module, info, options, pipeline_options)
     }
@@ -4977,8 +4977,36 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn write_type_defs(&mut self, module: &crate::Module) -> BackendResult {
-        let mut generated_argument_buffer_wrapper = false;
+    fn write_type_defs(&mut self, module: &crate::Module, options: &Options) -> BackendResult {
+        let mut generated_argument_buffer_wrapper = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, var)| {
+                let binding = var.binding.as_ref()?;
+                match module.types[var.ty].inner {
+                    crate::TypeInner::Image { .. } | crate::TypeInner::Sampler { .. } => {
+                        Some(crate::ResourceBinding {
+                            group: binding.group,
+                            binding: binding.binding,
+                        })
+                    }
+                    _ => None,
+                }
+            })
+            .any(|binding| {
+                options.per_entry_point_map.values().any(|entry_point| {
+                    entry_point
+                        .resources
+                        .get(&binding)
+                        .is_some_and(|target| target.buffer.is_some())
+                })
+            });
+        if generated_argument_buffer_wrapper {
+            writeln!(self.out, "template <typename T>")?;
+            writeln!(self.out, "struct {ARGUMENT_BUFFER_WRAPPER_STRUCT} {{")?;
+            writeln!(self.out, "{}T {WRAPPED_ARRAY_FIELD};", back::INDENT)?;
+            writeln!(self.out, "}};")?;
+        }
         let mut generated_external_texture_wrapper = false;
         for (handle, ty) in module.types.iter() {
             match ty.inner {
@@ -7519,9 +7547,15 @@ template <typename A>
                                             class: crate::ImageClass::External,
                                             ..
                                         } => target.external_texture.is_some(),
+                                        crate::TypeInner::Image {
+                                            class:
+                                                crate::ImageClass::Sampled { .. }
+                                                | crate::ImageClass::Depth { .. },
+                                            ..
+                                        } => target.texture.is_some() || target.buffer.is_some(),
                                         crate::TypeInner::Image { .. } => target.texture.is_some(),
                                         crate::TypeInner::Sampler { .. } => {
-                                            target.sampler.is_some()
+                                            target.sampler.is_some() || target.buffer.is_some()
                                         }
                                         _ => target.buffer.is_some(),
                                     }
@@ -7872,6 +7906,7 @@ template <typename A>
             writeln!(self.out, "{result_type_name} {nested_fun_name}(")?;
 
             let mut args = Vec::new();
+            let mut argument_buffer_aliases = Vec::new();
 
             // If we have produced a struct holding the `EntryPoint`'s
             // `Function`'s arguments' varyings, pass that struct first.
@@ -8111,6 +8146,33 @@ template <typename A>
                     }
                 }
 
+                let argument_buffer_slot = match (&module.types[var.ty].inner, resolved.as_ref()) {
+                    (
+                        crate::TypeInner::Image {
+                            class:
+                                crate::ImageClass::Sampled { .. } | crate::ImageClass::Depth { .. },
+                            ..
+                        }
+                        | crate::TypeInner::Sampler { .. },
+                        Some(back::msl::ResolvedBinding::Resource(target)),
+                    ) if target.buffer.is_some()
+                        && target.texture.is_none()
+                        && target.sampler.is_none() =>
+                    {
+                        target.buffer
+                    }
+                    (
+                        crate::TypeInner::Image {
+                            class: crate::ImageClass::Storage { .. },
+                            ..
+                        },
+                        Some(back::msl::ResolvedBinding::Resource(target)),
+                    ) if target.buffer.is_some() => {
+                        return Err(Error::UnimplementedBindTarget(target.clone()));
+                    }
+                    _ => None,
+                };
+
                 match module.types[var.ty].inner {
                     crate::TypeInner::Image {
                         class: crate::ImageClass::External,
@@ -8184,12 +8246,26 @@ template <typename A>
                         if let Some(resolved) = resolved {
                             resolved.try_fmt(&mut binding)?;
                         }
-                        args.push(EntryPointArgument {
-                            ty_name: parts.ty_name,
-                            name: parts.var_name,
-                            binding,
-                            init: var.init,
-                        });
+                        if argument_buffer_slot.is_some() {
+                            let argument_name = self.namer.call("resource_argument_buffer");
+                            argument_buffer_aliases.push((parts.var_name, argument_name.clone()));
+                            args.push(EntryPointArgument {
+                                ty_name: format!(
+                                    "constant {ARGUMENT_BUFFER_WRAPPER_STRUCT}<{}>*",
+                                    parts.ty_name
+                                ),
+                                name: argument_name,
+                                binding,
+                                init: None,
+                            });
+                        } else {
+                            args.push(EntryPointArgument {
+                                ty_name: parts.ty_name,
+                                name: parts.var_name,
+                                binding,
+                                init: var.init,
+                            });
+                        }
                     }
                 }
             }
@@ -8299,6 +8375,14 @@ template <typename A>
                 writeln!(
                     self.out,
                     "{}const uint {name} = *{buffer_name};",
+                    back::INDENT
+                )?;
+            }
+
+            for (resource_name, argument_name) in argument_buffer_aliases {
+                writeln!(
+                    self.out,
+                    "{}const auto {resource_name} = {argument_name}->{WRAPPED_ARRAY_FIELD};",
                     back::INDENT
                 )?;
             }

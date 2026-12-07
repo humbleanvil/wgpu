@@ -48,6 +48,10 @@ Bottom level categories:
 
 - Add `Device::supports_mesh_command_index_mixed_draws()` to report whether counted mesh-command-index draws can share a render pass with supported ordinary single draws. The capability is independent of the counted command limit.
 
+#### Metal
+
+- Counted mesh-command-index draws can use direct sampled textures and samplers within the available per-stage resource slots. Metal records each handle for non-inheriting ICB commands and declares sampled textures resident at the consuming task, mesh, or fragment stage. Storage and external textures remain unsupported for this lowering.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes

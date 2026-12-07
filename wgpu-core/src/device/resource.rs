@@ -466,11 +466,7 @@ fn mesh_command_index_layout_supported(layout: &binding_model::PipelineLayout) -
             }
             match &entry.ty {
                 wgt::BindingType::Buffer { .. } => true,
-                wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler(_)
-                    if entry.count.is_some() =>
-                {
-                    true
-                }
+                wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler(_) => true,
                 _ => false,
             }
         })
@@ -5292,7 +5288,7 @@ impl Device {
             {
                 return Err(pipeline::CreatePipelineError::Internal {
                     stage: wgt::ShaderStages::TASK | wgt::ShaderStages::MESH,
-                    message: "mesh command ordinal requires buffer resources, sampled texture/sampler arrays, and no immediate bytes".to_string(),
+                    message: "mesh command ordinal requires buffer resources, sampled textures/samplers, and no immediate bytes".to_string(),
                 });
             }
         }
