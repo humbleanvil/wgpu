@@ -217,6 +217,15 @@ pub(super) fn compile_msl_library(
 }
 
 impl super::Device {
+    fn mesh_command_index_enabled(&self) -> bool {
+        self.features.contains(
+            wgt::Features::EXPERIMENTAL_MESH_SHADER | wgt::Features::MULTI_DRAW_INDIRECT_COUNT,
+        ) && self
+            .icb
+            .as_ref()
+            .is_some_and(|icb| icb.lowers_mesh_command_index())
+    }
+
     fn load_shader(
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
@@ -1223,8 +1232,8 @@ impl crate::Device for super::Device {
                 buffer_index,
             })
         });
-
         let mut command_index_buffer_counts = stage_data.map_ref(|info| info.counters.buffers);
+
         let per_stage_map = stage_data.map(|info| naga::back::msl::EntryPointResources {
             immediates_buffer: info
                 .pc_buffer
@@ -1238,54 +1247,57 @@ impl crate::Device for super::Device {
             resources: info.resources,
         });
 
-        let mut mesh_command_index_per_stage_map = per_stage_map.clone();
-        let mut mesh_command_index_layout_supported = true;
-        for (group_index, bind_group_layout) in desc.bind_group_layouts.iter().enumerate() {
-            let Some(bind_group_layout) = bind_group_layout else {
-                continue;
-            };
-            for entry in bind_group_layout.entries.iter() {
-                if entry.count.is_some()
-                    || !matches!(
-                        entry.ty,
-                        wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler(_)
-                    )
-                {
+        let mesh_command_index_per_stage_map = if self.mesh_command_index_enabled() {
+            let mut mesh_command_index_per_stage_map = per_stage_map.clone();
+            let mut mesh_command_index_layout_supported = true;
+            for (group_index, bind_group_layout) in desc.bind_group_layouts.iter().enumerate() {
+                let Some(bind_group_layout) = bind_group_layout else {
                     continue;
-                }
-                let resource_binding = naga::ResourceBinding {
-                    group: group_index as u32,
-                    binding: entry.binding,
                 };
-                for stage in [
-                    naga::ShaderStage::Task,
-                    naga::ShaderStage::Mesh,
-                    naga::ShaderStage::Fragment,
-                ] {
-                    if !entry.visibility.contains(map_naga_stage(stage)) {
+                for entry in bind_group_layout.entries.iter() {
+                    if entry.count.is_some()
+                        || !matches!(
+                            entry.ty,
+                            wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler(_)
+                        )
+                    {
                         continue;
                     }
-                    let slot = &mut command_index_buffer_counts[stage];
-                    if *slot >= MAX_BUFFERS {
-                        mesh_command_index_layout_supported = false;
-                        continue;
-                    }
-                    let Some(target) = mesh_command_index_per_stage_map[stage]
-                        .resources
-                        .get_mut(&resource_binding)
-                    else {
-                        mesh_command_index_layout_supported = false;
-                        continue;
+                    let resource_binding = naga::ResourceBinding {
+                        group: group_index as u32,
+                        binding: entry.binding,
                     };
-                    target.buffer = Some(*slot as _);
-                    target.texture = None;
-                    target.sampler = None;
-                    *slot += 1;
+                    for stage in [
+                        naga::ShaderStage::Task,
+                        naga::ShaderStage::Mesh,
+                        naga::ShaderStage::Fragment,
+                    ] {
+                        if !entry.visibility.contains(map_naga_stage(stage)) {
+                            continue;
+                        }
+                        let slot = &mut command_index_buffer_counts[stage];
+                        if *slot >= MAX_BUFFERS {
+                            mesh_command_index_layout_supported = false;
+                            continue;
+                        }
+                        let Some(target) = mesh_command_index_per_stage_map[stage]
+                            .resources
+                            .get_mut(&resource_binding)
+                        else {
+                            mesh_command_index_layout_supported = false;
+                            continue;
+                        };
+                        target.buffer = Some(*slot as _);
+                        target.texture = None;
+                        target.sampler = None;
+                        *slot += 1;
+                    }
                 }
             }
-        }
-        let mesh_command_index_per_stage_map =
-            mesh_command_index_layout_supported.then_some(mesh_command_index_per_stage_map);
+            mesh_command_index_layout_supported.then_some(mesh_command_index_per_stage_map)
+        } else {
+            None
+        };
 
         self.counters.pipeline_layouts.add(1);
 
@@ -1316,10 +1328,7 @@ impl crate::Device for super::Device {
     ) -> DeviceResult<super::BindGroup> {
         autoreleasepool(|_| {
             let mut bg = super::BindGroup::default();
-            let mesh_command_index_resources = self
-                .icb
-                .as_ref()
-                .is_some_and(|icb| icb.lowers_mesh_command_index());
+            let mesh_command_index_resources = self.mesh_command_index_enabled();
             for (&stage, counter) in super::NAGA_STAGES.iter().zip(bg.counters.iter_mut()) {
                 let stage_bit = map_naga_stage(stage);
                 let mut dynamic_offsets_count = 0u32;

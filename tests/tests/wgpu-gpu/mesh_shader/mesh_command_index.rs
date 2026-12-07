@@ -1343,10 +1343,17 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         mipmap_filter: wgpu::MipmapFilterMode::Nearest,
         ..Default::default()
     });
+    let direct_mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("direct mask linear sampler distinct from material sampler"),
+        min_filter: wgpu::FilterMode::Linear,
+        mag_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
     let direct_mask = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("direct fragment texture for ordinal resource replay"),
+        label: Some("nonuniform direct mask for ordinal resource replay"),
         size: wgpu::Extent3d {
-            width: 1,
+            width: 2,
             height: 1,
             depth_or_array_layers: 1,
         },
@@ -1365,19 +1372,54 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &[255, 255, 255, 255],
+        &[255, 255, 255, 255, 0, 0, 0, 255],
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(4),
+            bytes_per_row: Some(8),
             rows_per_image: Some(1),
         },
         wgpu::Extent3d {
-            width: 1,
+            width: 2,
             height: 1,
             depth_or_array_layers: 1,
         },
     );
     let direct_mask_view = direct_mask.create_view(&Default::default());
+    let replacement_direct_mask = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("replacement nonuniform direct mask for ordinal resource replay"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &replacement_direct_mask,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[0, 0, 0, 255, 255, 255, 255, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let replacement_direct_mask_view = replacement_direct_mask.create_view(&Default::default());
     let ordinal_winner = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("direct Rgba32Uint winner payload for ordinal resource replay"),
         size: wgpu::Extent3d {
@@ -1532,7 +1574,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: BindingResource::Sampler(&sampler),
+                resource: BindingResource::Sampler(&direct_mask_sampler),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
@@ -1566,11 +1608,45 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: BindingResource::Sampler(&sampler),
+                resource: BindingResource::Sampler(&direct_mask_sampler),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: BindingResource::TextureView(&mismatched_winner_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::TextureView(&shadow_array_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(&field_texture_view),
+            },
+        ],
+    });
+    let replacement_direct_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("replacement direct texture and nearest sampler for counted replay"),
+        layout: &material_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureViewArray(&material_view_refs),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::SamplerArray(&sampler_refs),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(&replacement_direct_mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(&ordinal_winner_view),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
@@ -1970,6 +2046,8 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     let resolve_readback = ReadbackBuffers::new(device, &resolve_target);
     let mismatched_winner_target = mesh_command_index_target(device);
     let mismatched_winner_readback = ReadbackBuffers::new(device, &mismatched_winner_target);
+    let sampler_replacement_target = mesh_command_index_target(device);
+    let sampler_replacement_readback = ReadbackBuffers::new(device, &sampler_replacement_target);
     let msaa_target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("four-sample ordinal color attachment with resolve"),
         size: wgpu::Extent3d {
@@ -2106,6 +2184,32 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 64, &count_buffer, 4, 4);
     }
     mismatched_winner_readback.copy_from(device, &mut encoder, &mismatched_winner_target);
+
+    {
+        let view = sampler_replacement_target.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("counted replay after direct mask texture and sampler replacement"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&task_pipeline);
+        pass.set_bind_group(0, &frame_group, &[]);
+        pass.set_bind_group(1, &replacement_direct_group, &[]);
+        pass.set_bind_group(2, &suffix_transition_mesh_group, &[0, 0]);
+        pass.multi_draw_mesh_tasks_indirect_count(&indirect_buffer, 64, &count_buffer, 4, 4);
+    }
+    sampler_replacement_readback.copy_from(device, &mut encoder, &sampler_replacement_target);
 
     let groups = [&frame_group, &material_group, &mesh_group];
     let replacement_groups = [&frame_group, &material_group, &replacement_mesh_group];
@@ -2518,8 +2622,12 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(material_textures);
     drop(material_views);
     drop(sampler);
+    drop(direct_mask_sampler);
     drop(direct_mask_view);
     drop(direct_mask);
+    drop(replacement_direct_group);
+    drop(replacement_direct_mask_view);
+    drop(replacement_direct_mask);
     drop(ordinal_winner_view);
     drop(ordinal_winner);
     drop(mismatched_winner_group);
@@ -2539,6 +2647,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     drop(wide_ordinal_layout);
     drop(resolve_target);
     drop(mismatched_winner_target);
+    drop(sampler_replacement_target);
     drop(record_buffer);
     drop(replacement_record_buffer);
     drop(diagnostic_buffer);
@@ -2609,6 +2718,9 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     let mismatched_winner_image = mismatched_winner_readback
         .retrieve(&ctx, wgpu::TextureAspect::All)
         .await;
+    let sampler_replacement_image = sampler_replacement_readback
+        .retrieve(&ctx, wgpu::TextureAspect::All)
+        .await;
     let mut attachment_images = Vec::with_capacity(attachment_readbacks.len());
     for readbacks in &attachment_readbacks {
         attachment_images.push([
@@ -2629,7 +2741,8 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
     };
     diagnostic_readback.unmap();
 
-    let expected_red = [255, 0, 0, 255];
+    let expected_red = [64, 0, 0, 255];
+    let expected_red_unmasked = [255, 0, 0, 255];
     let expected_green = [0, 255, 0, 255];
     let expected_blue = [0, 0, 255, 255];
     let expected_clear = [0, 0, 0, 0];
@@ -2757,6 +2870,11 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         expected_clear,
         "same canonical identity with mismatched physical work and triangle is rejected"
     );
+    assert_eq!(
+        mesh_command_index_pixel(sampler_replacement_image.all(), 51, 32),
+        expected_red_unmasked,
+        "replacement texture and nearest sampler contribute 1.0 instead of the original linear 0.25"
+    );
     for (x, y) in [(38, 32), (20, 32), (26, 32), (51, 16)] {
         assert_eq!(
             mesh_command_index_pixel(layout_shrink_image.all(), x, y),
@@ -2784,7 +2902,7 @@ async fn mesh_command_index_replay(ctx: TestingContext) {
         } else {
             assert_eq!(
                 mesh_command_index_pixel(attachments[0].all(), 51, 32),
-                expected_red
+                expected_red_unmasked
             );
             assert_eq!(id_at(51, 32), 3);
         }

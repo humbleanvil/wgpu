@@ -121,7 +121,7 @@ fn fragment_main(vertex: VertexOutput) -> @location(0) vec4f {
         materials[vertex.material_id],
         material_samplers[0],
         vec2f(0.5, 0.5));
-    let mask = textureSample(direct_mask, direct_mask_sampler, vec2f(0.5, 0.5));
+    let mask = textureSample(direct_mask, direct_mask_sampler, vec2f(0.625, 0.5));
     let winner = textureLoad(ordinal_winner, vec2i(0, 0), 0);
     let near_shadow = textureLoad(shadow_array, vec2i(0, 0), 0, 0);
     let far_shadow = textureLoad(shadow_array, vec2i(0, 0), 1, 0);
@@ -134,7 +134,11 @@ fn fragment_main(vertex: VertexOutput) -> @location(0) vec4f {
         && near_shadow == 0.75
         && far_shadow == 0.5
         && field > 0.5;
-    return sampled * frame.multiplier * mask * select(vec4f(0.0), vec4f(1.0), exact_winner);
+    let direct_mask_factor = select(1.0, mask.r, vertex.logical_id == 3u);
+    return sampled
+        * frame.multiplier
+        * vec4f(direct_mask_factor, direct_mask_factor, direct_mask_factor, 1.0)
+        * select(vec4f(0.0), vec4f(1.0), exact_winner);
 }
 
 @fragment
