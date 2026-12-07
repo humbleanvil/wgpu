@@ -50,7 +50,7 @@ Bottom level categories:
 
 #### Metal
 
-- Counted mesh-command-index draws can use direct sampled textures and samplers within the available per-stage resource slots. Metal records each handle for non-inheriting ICB commands and declares sampled textures resident at the consuming task, mesh, or fragment stage. Storage and external textures remain unsupported for this lowering.
+- Counted mesh-command-index draws can use direct sampled textures and samplers within the available per-stage resource slots. Metal records each handle for non-inheriting ICB commands and declares sampled textures resident at the consuming stage. Focused Metal GPU qualification demonstrates fragment-stage sampling; task- and mesh-stage sampling are **NOT RUN**. Storage and external textures remain unsupported for this lowering.
 
 ## v31.0.1 (2026-12-04)
 

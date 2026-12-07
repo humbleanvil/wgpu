@@ -1,7 +1,9 @@
 use wgpu::util::DeviceExt;
 mod mesh_command_index;
+mod mesh_command_index_direct_resources;
 
 use mesh_command_index::MESH_COMMAND_INDEX_REPLAY;
+use mesh_command_index_direct_resources::MESH_COMMAND_INDEX_DIRECT_RESOURCES_NO_ARRAYS;
 use wgpu_test::{
     apply, gpu_test, image::ReadbackBuffers, GpuTestConfiguration, GpuTestInitializer,
     TestParameters, TestingContext,
@@ -21,6 +23,7 @@ pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
         MESH_MULTI_DRAW_INDIRECT_COLOR_READBACK,
         MESH_MULTI_DRAW_INDIRECT_COUNT,
         MESH_COMMAND_INDEX_REPLAY,
+        MESH_COMMAND_INDEX_DIRECT_RESOURCES_NO_ARRAYS,
         MESH_PIPELINE_BASIC_MESH_NO_DRAW,
         MESH_PIPELINE_BASIC_TASK_MESH_FRAG_NO_DRAW,
     ]);

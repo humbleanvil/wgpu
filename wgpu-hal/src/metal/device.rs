@@ -999,7 +999,9 @@ impl crate::Device for super::Device {
             if let Some(label) = desc.label {
                 descriptor.setLabel(Some(&NSString::from_str(label)));
             }
-            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY) {
+            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY)
+                || self.mesh_command_index_enabled()
+            {
                 descriptor.setSupportArgumentBuffers(true);
             }
             let raw = self
